@@ -3,6 +3,8 @@
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
 #include <nodel/htable/hashtable.hxx>
+#include <nodel/core/Object.hxx>
+#include <nodel/parser/json.hxx>
 
 #include <cmath>
 #include <cstring>
@@ -84,6 +86,8 @@ static_assert(Encodable<std::vector<app::Point>> && Decodable<std::vector<app::P
 static_assert(Encodable<app::Tag> && !Decodable<app::Tag>);
 static_assert(!Encodable<app::Opaque> && !Decodable<app::Opaque>);
 static_assert(!Encodable<std::vector<int>>);
+static_assert(Encodable<nodel::Key> && Decodable<nodel::Key>);
+static_assert(Encodable<nodel::Object> && Decodable<nodel::Object>);
 
 namespace {
 
@@ -376,4 +380,168 @@ TEST_F(HashMapTest, RawEntries) {
     HashMap<int, int> ints{map.table()};
     ints.put(1, 2);
     EXPECT_EQ(map.size(), 2u);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// nodel::Key
+/////////////////////////////////////////////////////////////////////////////
+
+using nodel::Key;
+using nodel::Object;
+using nodel::Int;
+using nodel::UInt;
+using nodel::Float;
+using nodel::operator""_key;
+
+TEST(KeyCodec, Scalars) {
+    std::string buffer;
+    EXPECT_EQ(encode(Key{}, buffer).type, entry_type::nil);
+    EXPECT_EQ(round_trip(Key{}), nodel::nil);
+    EXPECT_EQ(round_trip(Key{-7}).type(), Key::INT);
+    EXPECT_EQ(round_trip(Key{-7}), -7);
+    EXPECT_EQ(round_trip(Key{2.5}).type(), Key::FLOAT);
+    EXPECT_EQ(round_trip(Key{2.5}), 2.5);
+    EXPECT_EQ(round_trip(Key{"abc"}), "abc");
+    EXPECT_EQ(round_trip(Key{std::string("a\0b", 3)}).as<std::string_view>(), std::string_view("a\0b", 3));
+}
+
+TEST(KeyCodec, EqualKeysShareEncoding) {
+    std::string a, b;
+    EXPECT_EQ(encode(Key{true}, a), encode(Key{1}, b));
+    EXPECT_EQ(encode(Key{false}, a), encode(Key{0}, b));
+    EXPECT_EQ(encode(Key{UInt{5}}, a), encode(Key{5}, b));
+    EXPECT_EQ(encode(Key{5.0}, a), encode(Key{5}, b));
+    EXPECT_EQ(encode(Key{-0.0}, a), encode(Key{0}, b));
+    EXPECT_EQ(encode(Key{-9223372036854775808.0}, a), encode(Key{std::numeric_limits<Int>::min()}, b));
+    EXPECT_EQ(encode(Key{9223372036854775808.0}, a), encode(Key{UInt{1} << 63}, b));
+    EXPECT_EQ(encode(Key{std::numeric_limits<Float>::quiet_NaN()}, a), encode(Key{-std::numeric_limits<Float>::quiet_NaN()}, b));
+    EXPECT_NE(encode(Key{5.5}, a), encode(Key{5}, b));
+    EXPECT_NE(encode(Key{"1"}, a), encode(Key{1}, b));
+}
+
+TEST(KeyCodec, CanonicalTypes) {
+    EXPECT_EQ(round_trip(Key{true}).type(), Key::INT);
+    EXPECT_EQ(round_trip(Key{3.0}).type(), Key::INT);
+    EXPECT_EQ(round_trip(Key{UInt{3}}).type(), Key::INT);
+    auto big = Key{std::numeric_limits<UInt>::max()};
+    EXPECT_EQ(round_trip(big).type(), Key::UINT);
+    EXPECT_EQ(round_trip(big), std::numeric_limits<UInt>::max());
+    auto inf = Key{std::numeric_limits<Float>::infinity()};
+    EXPECT_EQ(round_trip(inf).type(), Key::FLOAT);
+    EXPECT_EQ(round_trip(inf), std::numeric_limits<Float>::infinity());
+    auto huge = Key{1e30};
+    EXPECT_EQ(round_trip(huge).type(), Key::FLOAT);
+    EXPECT_TRUE(std::isnan(round_trip(Key{std::nan("")}).as<Float>()));
+}
+
+TEST(KeyCodec, DecodesBuiltInTypes) {
+    std::string buffer;
+    EXPECT_EQ(decode<Key>(encode(true, buffer)), true);
+    EXPECT_EQ(decode<Key>(encode(true, buffer)).type(), Key::BOOL);
+    EXPECT_EQ(decode<Key>(encode(uint64_t{9}, buffer)).type(), Key::UINT);
+    EXPECT_EQ(decode<Key>(encode(4.0, buffer)).type(), Key::FLOAT);
+    EXPECT_EQ(decode<Key>(encode(std::string{"s"}, buffer)), "s");
+    EXPECT_THROW(decode<Key>({entry_type::list, ""}), EntryTypeError);
+    EXPECT_THROW(decode<Key>({entry_type::user, ""}), EntryTypeError);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// nodel::Object
+/////////////////////////////////////////////////////////////////////////////
+
+TEST(ObjectCodec, Scalars) {
+    std::string buffer;
+    EXPECT_EQ(round_trip(Object{nodel::nil}), nodel::nil);
+    EXPECT_EQ(round_trip(Object{true}).type(), Object::BOOL);
+    EXPECT_EQ(round_trip(Object{-3}).type(), Object::INT);
+    EXPECT_EQ(round_trip(Object{UInt{3}}).type(), Object::UINT);
+    EXPECT_EQ(round_trip(Object{3.0}).type(), Object::FLOAT);
+    EXPECT_EQ(round_trip(Object{"text"}), "text");
+    EXPECT_EQ(encode(Object{42}, buffer), (Entry{entry_type::int64, bytes({42, 0, 0, 0, 0, 0, 0, 0})}));
+    EXPECT_EQ(encode(Object{"s"}, buffer), (Entry{entry_type::string, "s"}));
+}
+
+TEST(ObjectCodec, Containers) {
+    auto obj = nodel::json::parse(R"({"a": [1, -2, 3.5, true, null, "x", [], {}], "b": {"c": {"d": [[1], [2]]}}, "e": ""})");
+    ASSERT_EQ(obj.type(), Object::OMAP);
+    auto copy = round_trip(obj);
+    EXPECT_EQ(copy.type(), Object::OMAP);
+    EXPECT_EQ(copy.to_json(), obj.to_json());
+    EXPECT_TRUE(copy.parent().is_nil());
+    EXPECT_EQ(copy.get("a"_key).type(), Object::LIST);
+    EXPECT_EQ(copy.get("a"_key).get(3).type(), Object::BOOL);
+    EXPECT_EQ(copy.get("a"_key).get(1).type(), Object::INT);
+    EXPECT_EQ(copy.get("a"_key).get(7).type(), Object::OMAP);
+}
+
+TEST(ObjectCodec, MapKeysKeepTheirTypes) {
+    Object smap = Object::SMAP;
+    smap.set(Key{1}, "int");
+    smap.set(Key{UInt{2}}, "uint");
+    smap.set(Key{2.5}, "float");
+    smap.set(Key{"s"}, "str");
+    smap.set(Key{}, "nil");
+    auto copy = round_trip(smap);
+    ASSERT_EQ(copy.type(), Object::SMAP);
+    EXPECT_EQ(copy.size(), 5u);
+    std::vector<Key::ReprIX> types;
+    for (auto& key : copy.iter_keys()) types.push_back(key.type());
+    EXPECT_EQ(types, (std::vector<Key::ReprIX>{Key::NIL, Key::INT, Key::UINT, Key::FLOAT, Key::STR}));
+    EXPECT_EQ(copy.get(Key{2.5}), "float");
+}
+
+TEST(ObjectCodec, OrderedMapKeepsOrder) {
+    Object omap = Object::OMAP;
+    for (int i = 20; i > 0; --i) omap.set(Key{i}, i * i);
+    auto copy = round_trip(omap);
+    ASSERT_EQ(copy.type(), Object::OMAP);
+    std::vector<Int> keys;
+    for (auto& key : copy.iter_keys()) keys.push_back(key.as<Int>());
+    std::vector<Int> expect;
+    for (int i = 20; i > 0; --i) expect.push_back(i);
+    EXPECT_EQ(keys, expect);
+}
+
+TEST(ObjectCodec, LongStrings) {
+    Object list = Object::LIST;
+    list.append(std::string(300, 'x'));
+    list.append(std::string(70000, 'y'));
+    auto copy = round_trip(list);
+    EXPECT_EQ(copy.get(0).as<std::string>().size(), 300u);
+    EXPECT_EQ(copy.get(1).as<std::string>(), std::string(70000, 'y'));
+}
+
+TEST(ObjectCodec, Errors) {
+    std::string buffer;
+    EXPECT_THROW(encode(Object{}, buffer), nodel::EmptyReference);
+
+    EXPECT_THROW(decode<Object>({entry_type::user, ""}), EntryTypeError);
+    EXPECT_THROW(decode<Object>({entry_type::list, ""}), EntryTypeError);              // no count
+    EXPECT_THROW(decode<Object>({entry_type::list, bytes({2, 0})}), EntryTypeError);   // short
+    EXPECT_THROW(decode<Object>({entry_type::list, bytes({0, 0})}), EntryTypeError);   // trailing data
+    EXPECT_THROW(decode<Object>({entry_type::list, bytes({1, 99})}), EntryTypeError);  // bad element type
+    EXPECT_THROW(decode<Object>({entry_type::list, bytes({1, 1, 2})}), EntryTypeError);  // bad bool
+    EXPECT_THROW(decode<Object>({entry_type::list, bytes({1, 5, 5, 'a'})}), EntryTypeError);  // short string
+    EXPECT_THROW(decode<Object>({entry_type::sorted_map, bytes({1, 6, 0, 0})}), EntryTypeError);  // list key
+    EXPECT_THROW(decode<Object>({entry_type::list, std::string(11, '\xff')}), EntryTypeError);  // varint overflow
+    EXPECT_EQ(decode<Object>({entry_type::list, bytes({0})}).size(), 0u);
+}
+
+TEST_F(HashMapTest, KeyToObject) {
+    using Map = HashMap<Key, Object>;
+    Map map{file, Map::create(file)};
+    EXPECT_TRUE(map.put(Key{1}, nodel::json::parse("[1, 2, 3]")));
+    EXPECT_FALSE(map.put(Key{1.0}, nodel::json::parse(R"({"x": 1})")));  // same key
+    EXPECT_FALSE(map.put(Key{true}, "replaced"));
+    EXPECT_TRUE(map.put(Key{"1"}, 1.5));
+    EXPECT_EQ(map.size(), 2u);
+    EXPECT_EQ(map.get(Key{UInt{1}}), "replaced");
+    EXPECT_EQ(map.get(Key{"1"}), 1.5);
+
+    for (int i = 0; i < 1000; ++i)
+        map.put(Key{std::to_string(i)}, nodel::json::parse("{\"i\": " + std::to_string(i) + "}"));
+    EXPECT_EQ(map.get(Key{"777"})->get("i"_key), 777);
+
+    HashMap<int64_t, std::string> ints{map.table()};
+    EXPECT_EQ(ints.get(1), "replaced");
 }

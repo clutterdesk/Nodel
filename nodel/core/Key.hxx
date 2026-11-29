@@ -15,6 +15,7 @@
 #include <nodel/support/intern.hxx>
 #include <nodel/support/exception.hxx>
 #include <nodel/support/types.hxx>
+#include <nodel/htable/codec.hxx>
 
 using namespace std::literals::string_literals;
 using namespace std::literals::string_view_literals;
@@ -564,3 +565,67 @@ struct hash<nodel::Key>
 };
 
 } // namespace std
+
+
+namespace nodel {
+
+/////////////////////////////////////////////////////////////////////////////
+/// Hash table encoding of a Key (see nodel/htable/codec.hxx).
+/// - Keys that compare equal have the same encoding, so they are the same
+///   key in a hash table, as they are in a Nodel map.  To that end, bool
+///   and numeric keys are encoded in a canonical form, using the built-in
+///   encodings:
+///     - An integral value in the range of Int is an int64 entry.  This
+///       includes bool, and floats such as 2.0 and -0.0.
+///     - Any other integral value in the range of UInt is a uint64 entry.
+///     - Any other float is a float64 entry, and all NaNs have the same bits.
+/// - Consequently, a decoded Key may have a different type than the Key
+///   that was encoded: both Key(true) and Key(1.0) decode as Key(1).
+/// - String keys are string entries, which refer to the interned string.
+/// - Any nil, boolean, int64, uint64, float64 or string entry decodes as a
+///   Key, so a table written with built-in key types can be read with Key.
+/////////////////////////////////////////////////////////////////////////////
+inline
+htable::Entry to_entry(htable::type_tag<Key>, const Key& key, std::string& buffer) {
+    constexpr Float two_63 = 9223372036854775808.0;   // 2^63
+    constexpr Float two_64 = 18446744073709551616.0;  // 2^64
+    constexpr UInt  canonical_nan = 0x7ff8000000000000ull;
+
+    switch (key.type()) {
+        case Key::NIL:  return htable::encode(nullptr, buffer);
+        case Key::BOOL: return htable::encode((Int)key.as<bool>(), buffer);
+        case Key::INT:  return htable::encode(key.as<Int>(), buffer);
+        case Key::UINT: {
+            auto u = key.as<UInt>();
+            return std::in_range<Int>(u)? htable::encode((Int)u, buffer): htable::encode(u, buffer);
+        }
+        case Key::FLOAT: {
+            auto f = key.as<Float>();
+            if (std::isnan(f)) return htable::encode(std::bit_cast<Float>(canonical_nan), buffer);
+            if (std::trunc(f) == f) {
+                if (f >= -two_63 && f < two_63) return htable::encode((Int)f, buffer);
+                if (f >= 0 && f < two_64)       return htable::encode((UInt)f, buffer);
+            }
+            return htable::encode(f, buffer);
+        }
+        case Key::STR: return {htable::entry_type::string, key.as<StringView>()};
+        default:       throw Key::wrong_type(key.type());
+    }
+}
+
+/// @throw htable::EntryTypeError if @p e is not one of the scalar types.
+inline
+Key from_entry(htable::type_tag<Key>, const htable::Entry& e) {
+    namespace et = htable::entry_type;
+    switch (e.type) {
+        case et::nil:     htable::decode<std::nullptr_t>(e); return nil;
+        case et::boolean: return htable::decode<bool>(e);
+        case et::int64:   return htable::decode<Int>(e);
+        case et::uint64:  return htable::decode<UInt>(e);
+        case et::float64: return htable::decode<Float>(e);
+        case et::string:  return htable::decode<std::string_view>(e);
+        default:          throw htable::EntryTypeError("Key", e.type);
+    }
+}
+
+} // namespace nodel

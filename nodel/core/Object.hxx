@@ -4270,3 +4270,243 @@ struct hash<nodel::Object>
 };
 
 } // namespace std
+
+
+namespace nodel {
+
+/////////////////////////////////////////////////////////////////////////////
+/// Hash table encoding of an Object (see nodel/htable/codec.hxx).
+/// - Scalars use the built-in encodings, and keep their type: unlike Key,
+///   Object(true), Object(1) and Object(1.0) have different encodings.  Use
+///   Key, rather than Object, as the key type of a table whose numeric keys
+///   should match by value.
+/// - A list, sorted map or ordered map is a @c list, @c sorted_map or
+///   @c ordered_map entry, whose data is a varint (unsigned LEB128) count,
+///   followed by the count elements, or count key / value element pairs.
+/// - Each element is a type byte followed by its payload:
+///     - nil: nothing
+///     - boolean: one byte, 0 or 1
+///     - int64, uint64, float64: 8 bytes little-endian
+///     - string: a varint size followed by the bytes
+///     - list, sorted_map, ordered_map: as the data of the top level entry
+/// - Map keys keep their type, as the keys of a Nodel map do.
+/// - An Object bound to a DataSource is encoded by its data.  Empty objects,
+///   and objects of type ANY, DSRC, DEL and ERROR cannot be encoded.
+/// - A decoded Object is a new tree with no parent.
+/////////////////////////////////////////////////////////////////////////////
+namespace impl::object_codec {
+
+namespace et = htable::entry_type;
+
+inline void put_varint(std::string& out, uint64_t value) {
+    for (; value >= 0x80; value >>= 7)
+        out += (char)((value & 0x7f) | 0x80);
+    out += (char)value;
+}
+
+inline void put_u64(std::string& out, uint64_t value) {
+    for (size_t i = 0; i < 8; ++i, value >>= 8)
+        out += (char)(value & 0xff);
+}
+
+inline void put_string(std::string& out, std::string_view s) {
+    put_varint(out, s.size());
+    out += s;
+}
+
+inline
+void put_key(std::string& out, const Key& key) {
+    switch (key.type()) {
+        case Key::NIL:   out += (char)et::nil; break;
+        case Key::BOOL:  out += (char)et::boolean; out += key.as<bool>()? '\1': '\0'; break;
+        case Key::INT:   out += (char)et::int64; put_u64(out, (uint64_t)key.as<Int>()); break;
+        case Key::UINT:  out += (char)et::uint64; put_u64(out, key.as<UInt>()); break;
+        case Key::FLOAT: out += (char)et::float64; put_u64(out, std::bit_cast<uint64_t>(key.as<Float>())); break;
+        case Key::STR:   out += (char)et::string; put_string(out, key.as<StringView>()); break;
+        default:         throw Key::wrong_type(key.type());
+    }
+}
+
+inline void put_element(std::string& out, const Object& obj);
+
+/// Writes the count and elements of a container.
+inline
+void put_container(std::string& out, const Object& obj, Object::ReprIX type) {
+    put_varint(out, obj.size());
+    if (type == Object::LIST) {
+        for (const auto& value : obj.iter_values())
+            put_element(out, value);
+    } else {
+        for (const auto& [key, value] : obj.iter_items()) {
+            put_key(out, key);
+            put_element(out, value);
+        }
+    }
+}
+
+inline
+void put_element(std::string& out, const Object& obj) {
+    if (obj.is_empty()) throw Object::empty_reference();
+    auto type = obj.type();
+    switch (type) {
+        case Object::NIL:   out += (char)et::nil; break;
+        case Object::BOOL:  out += (char)et::boolean; out += obj.as<bool>()? '\1': '\0'; break;
+        case Object::INT:   out += (char)et::int64; put_u64(out, (uint64_t)obj.as<Int>()); break;
+        case Object::UINT:  out += (char)et::uint64; put_u64(out, obj.as<UInt>()); break;
+        case Object::FLOAT: out += (char)et::float64; put_u64(out, std::bit_cast<uint64_t>(obj.as<Float>())); break;
+        case Object::STR:   out += (char)et::string; put_string(out, obj.as<String>()); break;
+        case Object::LIST:  out += (char)et::list; put_container(out, obj, type); break;
+        case Object::SMAP:  out += (char)et::sorted_map; put_container(out, obj, type); break;
+        case Object::OMAP:  out += (char)et::ordered_map; put_container(out, obj, type); break;
+        default:            throw Object::wrong_type(type);
+    }
+}
+
+/// Reads the elements of a container entry.
+class Reader
+{
+  public:
+    explicit Reader(std::string_view data) : m_data{data} {}
+
+    /// Reads a container payload, and checks that it is the whole entry.
+    Object read_entry(htable::EntryType type) {
+        auto obj = read_container(type);
+        if (m_pos != m_data.size()) malformed();
+        return obj;
+    }
+
+  private:
+    [[noreturn]] static void malformed() {
+        throw htable::EntryTypeError("malformed Object entry"s);
+    }
+
+    std::string_view take(uint64_t n) {
+        if (n > m_data.size() - m_pos) malformed();
+        auto s = m_data.substr(m_pos, (size_t)n);
+        m_pos += (size_t)n;
+        return s;
+    }
+
+    uint8_t byte() { return (uint8_t)take(1)[0]; }
+
+    uint64_t varint() {
+        uint64_t value = 0;
+        for (unsigned shift = 0; shift < 64; shift += 7) {
+            uint8_t b = byte();
+            if (shift == 63 && b > 1) malformed();
+            value |= (uint64_t)(b & 0x7f) << shift;
+            if (!(b & 0x80)) return value;
+        }
+        malformed();
+    }
+
+    uint64_t u64() {
+        auto s = take(8);
+        uint64_t value = 0;
+        for (size_t i = 8; i-- > 0; )
+            value = (value << 8) | (uint8_t)s[i];
+        return value;
+    }
+
+    bool boolean() {
+        auto b = byte();
+        if (b > 1) malformed();
+        return b != 0;
+    }
+
+    Key read_key() {
+        switch (byte()) {
+            case et::nil:     return nil;
+            case et::boolean: return boolean();
+            case et::int64:   return (Int)u64();
+            case et::uint64:  return u64();
+            case et::float64: return std::bit_cast<Float>(u64());
+            case et::string:  return take(varint());
+            default:          malformed();
+        }
+    }
+
+    Object read_element() {
+        auto type = byte();
+        switch (type) {
+            case et::nil:     return nil;
+            case et::boolean: return boolean();
+            case et::int64:   return (Int)u64();
+            case et::uint64:  return u64();
+            case et::float64: return std::bit_cast<Float>(u64());
+            case et::string:  return take(varint());
+            case et::list:        [[fallthrough]];
+            case et::sorted_map:  [[fallthrough]];
+            case et::ordered_map: return read_container(type);
+            default:          malformed();
+        }
+    }
+
+    /// Every element is at least one byte, so a corrupt count runs out of
+    /// data rather than looping indefinitely.
+    Object read_container(htable::EntryType type) {
+        auto count = varint();
+        if (type == et::list) {
+            Object list = Object::LIST;
+            for (uint64_t i = 0; i < count; ++i)
+                list.append(read_element());
+            return list;
+        }
+        Object map = (type == et::sorted_map)? Object::SMAP: Object::OMAP;
+        for (uint64_t i = 0; i < count; ++i) {
+            auto key = read_key();
+            map.set(key, read_element());
+        }
+        return map;
+    }
+
+  private:
+    std::string_view m_data;
+    size_t           m_pos = 0;
+};
+
+} // namespace impl::object_codec
+
+inline
+htable::Entry to_entry(htable::type_tag<Object>, const Object& obj, std::string& buffer) {
+    namespace et = htable::entry_type;
+    if (obj.is_empty()) throw Object::empty_reference();
+    auto type = obj.type();
+    auto container = [&] (htable::EntryType entry_type) -> htable::Entry {
+        buffer.clear();
+        impl::object_codec::put_container(buffer, obj, type);
+        return {entry_type, buffer};
+    };
+    switch (type) {
+        case Object::NIL:   return htable::encode(nullptr, buffer);
+        case Object::BOOL:  return htable::encode(obj.as<bool>(), buffer);
+        case Object::INT:   return htable::encode(obj.as<Int>(), buffer);
+        case Object::UINT:  return htable::encode(obj.as<UInt>(), buffer);
+        case Object::FLOAT: return htable::encode(obj.as<Float>(), buffer);
+        case Object::STR:   return {et::string, obj.as<String>()};
+        case Object::LIST:  return container(et::list);
+        case Object::SMAP:  return container(et::sorted_map);
+        case Object::OMAP:  return container(et::ordered_map);
+        default:            throw Object::wrong_type(type);
+    }
+}
+
+/// @throw htable::EntryTypeError if @p e is not an Object, or is malformed.
+inline
+Object from_entry(htable::type_tag<Object>, const htable::Entry& e) {
+    namespace et = htable::entry_type;
+    switch (e.type) {
+        case et::nil:         htable::decode<std::nullptr_t>(e); return nil;
+        case et::boolean:     return htable::decode<bool>(e);
+        case et::int64:       return htable::decode<Int>(e);
+        case et::uint64:      return htable::decode<UInt>(e);
+        case et::float64:     return htable::decode<Float>(e);
+        case et::string:      return htable::decode<std::string_view>(e);
+        case et::list:        [[fallthrough]];
+        case et::sorted_map:  [[fallthrough]];
+        case et::ordered_map: return impl::object_codec::Reader{e.data}.read_entry(e.type);
+        default:              throw htable::EntryTypeError("Object", e.type);
+    }
+}
+
+} // namespace nodel

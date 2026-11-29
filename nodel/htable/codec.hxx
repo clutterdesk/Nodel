@@ -83,6 +83,9 @@ constexpr EntryType int64   = 2;    ///< Signed integers, 8 bytes little-endian.
 constexpr EntryType uint64  = 3;    ///< Unsigned integers, 8 bytes little-endian.
 constexpr EntryType float64 = 4;    ///< float and double, IEEE 754 binary64, 8 bytes little-endian.
 constexpr EntryType string  = 5;    ///< std::string and std::string_view, the bytes of the string.
+constexpr EntryType list        = 6;    ///< nodel::Object list (see nodel/core/Object.hxx).
+constexpr EntryType sorted_map  = 7;    ///< nodel::Object sorted map (see nodel/core/Object.hxx).
+constexpr EntryType ordered_map = 8;    ///< nodel::Object ordered map (see nodel/core/Object.hxx).
 constexpr EntryType user    = 128;  ///< First type code for application types.
 } // namespace entry_type
 
