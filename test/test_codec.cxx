@@ -3,7 +3,6 @@
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
 #include <nodel/htable/hashtable.hxx>
-#include <nodel/core/Object.hxx>
 #include <nodel/parser/json.hxx>
 
 #include <cmath>
