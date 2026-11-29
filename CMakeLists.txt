@@ -169,8 +169,11 @@ file(GLOB NODEL_TEST_SRC
     nodel/**/*.hxx
     nodel/**/*.cxx
     test/main.cxx
+    test/test_blocks.cxx
+    test/test_codec.cxx
     test/test_csv.cxx
     test/test_filesystem.cxx
+    test/test_hashtable.cxx
     test/test_intern.cxx
     test/test_json.cxx
     test/test_key.cxx
