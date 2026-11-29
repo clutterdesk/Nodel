@@ -14,6 +14,7 @@
 #include <nodel/parser/json.hxx>
 #include <nodel/core.hxx>
 #include <nodel/filesystem.hxx>
+#include <nodel/htable.hxx>
 
 #if PYNODEL_ROCKSDB == 1
 #include <nodel/kvdb.hxx>
@@ -1195,6 +1196,7 @@ PyMODINIT_FUNC
 PyInit_nodel(void)
 {
     nodel::filesystem::configure();
+    nodel::htable::configure();
 
 #if PYNODEL_ROCKSDB == 1
     nodel::kvdb::configure();
