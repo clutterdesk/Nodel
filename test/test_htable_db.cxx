@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <set>
 #include <string>
 
@@ -21,6 +23,7 @@ using nodel::htable::ObjectMap;
 namespace {
 
 const char* test_path = "test_data/test.htbl";
+const char* swap_path = "test_data/test.htbl.swap";
 
 /// Opens the test file directly, without the DataSource, creating the table
 /// if needed.  The file must not be open through a DB at the same time.
@@ -55,6 +58,7 @@ void build_db_for_slicing() {
 
 void delete_db() {
     std::filesystem::remove(test_path);
+    std::filesystem::remove(swap_path);
 }
 
 std::set<std::string> key_strings(const KeyList& keys) {
@@ -112,6 +116,57 @@ TEST(HTableDB, Save) {
     EXPECT_TRUE(kst.get("tmp_1"_key) == nil);
     EXPECT_TRUE(kst.get("tmp_2"_key) == nil);
     EXPECT_EQ(kst.get("tea"_key), "tea");
+}
+
+TEST(HTableDB, FailedUpdateLeavesFileUnchanged) {
+    build_db();
+    Finally finally{ []() { delete_db(); } };
+
+    auto& fm = htable::FileManager::get_instance();
+    auto p_entry = fm.open(test_path);
+    Finally close{ [&] () { fm.close(p_entry); } };
+
+    EXPECT_THROW(p_entry->update([] (ObjectMap& m) {
+        m.remove("tea"_key);
+        for (int i=0; i<1000; ++i)
+            m.put(Key{i + 1000}, Object{i});
+        throw std::runtime_error("simulated failure");
+    }, false), std::runtime_error);
+
+    EXPECT_FALSE(std::filesystem::exists(swap_path));
+    EXPECT_EQ(p_entry->map.size(), 8UL);
+    EXPECT_EQ(*p_entry->map.get("tea"_key), "tea");
+    EXPECT_FALSE(p_entry->map.get(Key{1000}).has_value());
+    p_entry->file.validate();
+
+    // The entry is still usable after the failure.
+    p_entry->update([] (ObjectMap& m) { m.put("x"_key, Object{1}); }, true);
+    EXPECT_EQ(*p_entry->map.get("x"_key), 1);
+}
+
+TEST(HTableDB, SaveReplacesStaleSwapFile) {
+    build_db();
+    Finally finally{ []() { delete_db(); } };
+
+    // A swap file left behind by a crash during a save.
+    {
+        std::ofstream stale{swap_path};
+        stale << "stale";
+    }
+
+    {
+        Object kst = new DB(test_path, DataSource::Origin::SOURCE);
+        kst.set("tmp"_key, "tmp");
+        kst.del("tea"_key);
+        kst.save();
+        EXPECT_FALSE(std::filesystem::exists(swap_path));
+    }
+
+    BlockFile file{test_path};
+    file.validate();
+    ObjectMap map{file, file.root()};
+    EXPECT_EQ(*map.get("tmp"_key), "tmp");
+    EXPECT_FALSE(map.get("tea"_key).has_value());
 }
 
 TEST(HTableDB, Reopen) {

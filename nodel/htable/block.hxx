@@ -29,6 +29,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/clonefile.h>
+#elif defined(__linux__)
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #endif
 
 namespace nodel::htable {
@@ -738,6 +744,55 @@ void BlockFile::raise_os_error(const char* what) const {
     std::string err = std::strerror(errno);
 #endif
     throw BlockFileError(std::string{what} + " failed: " + err + " (" + m_path.string() + ")");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Copies the file at @p src to @p dst, which must not exist.
+/// - Where the filesystem supports it (APFS, Btrfs, XFS), the copy is a
+///   copy-on-write clone, which takes time independent of the file size.
+///   Otherwise the data is copied.
+/// - Modifications made through a mapping of @p src are seen by the copy,
+///   whether or not they have been written to the disk.
+/// @throw BlockFileError on failure.
+/////////////////////////////////////////////////////////////////////////////
+inline
+void clone_file(const std::filesystem::path& src, const std::filesystem::path& dst) {
+#if defined(__APPLE__)
+    if (::clonefile(src.c_str(), dst.c_str(), 0) == 0)
+        return;
+#elif defined(__linux__)
+    if (int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC); src_fd >= 0) {
+        int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        bool cloned = dst_fd >= 0 && ::ioctl(dst_fd, FICLONE, src_fd) == 0;
+        if (dst_fd >= 0) ::close(dst_fd);
+        ::close(src_fd);
+        if (cloned) return;
+        if (dst_fd >= 0) ::unlink(dst.c_str());
+    }
+#endif
+    std::error_code ec;
+    if (!std::filesystem::copy_file(src, dst, ec))
+        throw BlockFileError("copy failed: " + ec.message() + " (" + src.string() + ")");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Waits for changes to the entries of directory @p dir, such as a rename,
+/// to reach the disk.  This does nothing on Windows.
+/// @throw BlockFileError on failure.
+/////////////////////////////////////////////////////////////////////////////
+inline
+void sync_directory(const std::filesystem::path& dir) {
+#ifndef _WIN32
+    auto path = dir.empty()? std::filesystem::path{"."}: dir;
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        throw BlockFileError(std::string{"open failed: "} + std::strerror(errno) + " (" + path.string() + ")");
+    int rc = ::fsync(fd);
+    int err = errno;
+    ::close(fd);
+    if (rc != 0)
+        throw BlockFileError(std::string{"sync failed: "} + std::strerror(err) + " (" + path.string() + ")");
+#endif
 }
 
 } // namespace nodel::htable

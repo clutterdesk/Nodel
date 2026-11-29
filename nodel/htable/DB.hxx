@@ -21,7 +21,9 @@ using ObjectMap = HashMap<Key, Object>;
 /// - Two BlockFiles mapping the same file would each cache the file size and
 ///   mapping, and growth through one would corrupt the other, so every DB on
 ///   a path must use the same BlockFile.
-/// - A file with no root block is given an empty hash table as its root.
+/// - A file that does not exist, or is empty, is created holding an empty
+///   hash table, atomically.  An existing file with no root block is given an
+///   empty hash table as its root, in place.
 /// - The class is not synchronized.
 /////////////////////////////////////////////////////////////////////////////
 class FileManager
@@ -29,19 +31,53 @@ class FileManager
   public:
     struct Entry
     {
-        explicit Entry(const std::filesystem::path& path) : file{path}, map{file, root_of(file)} {}
+        explicit Entry(const std::filesystem::path& path)
+          : path{create(path)}, file{path}, map{file, root_of(file)} {}
 
+        /// Modifies the file atomically, using a swap file.
+        /// - The file is copied to the swap file, which is cloned rather than
+        ///   copied where the filesystem supports it.  @p func is called with
+        ///   a map of the copy, which is then renamed over the file, and the
+        ///   file is reopened.
+        /// - If the process exits during the update, the file is either
+        ///   unchanged or fully updated, though a swap file may be left
+        ///   behind.  If @p sync is false, the update may be lost, but the
+        ///   file is still not corrupted, if the operating system crashes.
+        /// - The file is closed during the update, since Windows cannot copy
+        ///   or replace a file that is open, so the update invalidates every
+        ///   iterator of @ref map.
+        /// - If an exception is thrown, the file is unchanged.
+        template <class Func>
+        void update(Func&& func, bool sync);
+
+        std::filesystem::path path;
         BlockFile file;
         ObjectMap map;
         size_t    ref_count = 1;
 
       private:
+        static std::filesystem::path swap_path_of(const std::filesystem::path& path) {
+            auto swap = path;
+            swap += ".swap";
+            return swap;
+        }
+
+        /// Creates the file at @p path holding an empty hash table, if it
+        /// does not exist or is empty.
+        /// @return @p path.
+        static const std::filesystem::path& create(const std::filesystem::path& path);
+
         /// Returns the root block of @p file, creating an empty table if
         /// the file has none.
         static FilePtr root_of(BlockFile& file) {
             if (file.root() == null_fptr)
                 file.set_root(ObjectMap::create(file));
             return file.root();
+        }
+
+        void reopen() {
+            file.open(path);
+            map = ObjectMap{file, root_of(file)};
         }
     };
 
@@ -65,6 +101,59 @@ class FileManager
 
     std::unordered_map<std::string, std::unique_ptr<Entry>> m_entries;
 };
+
+inline
+const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0)
+        return path;
+    if (ec)
+        throw BlockFileError("stat failed: " + ec.message() + " (" + path.string() + ")");
+
+    auto swap = swap_path_of(path);
+    std::filesystem::remove(swap, ec);
+    try {
+        {
+            BlockFile file{swap};
+            file.set_root(ObjectMap::create(file));
+            file.sync();
+        }
+        std::filesystem::rename(swap, path);
+        sync_directory(path.parent_path());
+    } catch (...) {
+        std::filesystem::remove(swap, ec);
+        throw;
+    }
+    return path;
+}
+
+template <class Func>
+void FileManager::Entry::update(Func&& func, bool sync) {
+    auto swap = swap_path_of(path);
+    std::error_code ec;
+    std::filesystem::remove(swap, ec);
+
+    file.close();
+    try {
+        clone_file(path, swap);
+        {
+            BlockFile swap_file{swap};
+            if (swap_file.root() == null_fptr)
+                throw BlockFileError("hash table file has no root (" + path.string() + ")");
+            ObjectMap swap_map{swap_file, swap_file.root()};
+            func(swap_map);
+            if (sync) swap_file.sync();
+        }
+        std::filesystem::rename(swap, path);
+    } catch (...) {
+        std::filesystem::remove(swap, ec);
+        reopen();
+        throw;
+    }
+
+    reopen();
+    if (sync) sync_directory(path.parent_path());
+}
 
 inline
 FileManager::Entry* FileManager::open(const std::filesystem::path& path) {
@@ -99,9 +188,10 @@ void FileManager::close(Entry* p_entry) {
 ///   @ref FileManager, but no synchronization is provided.  Use
 ///   Object::refresh or Object::reset to synchronize one object after changes
 ///   have been made to the file.
-/// - Updates and deletes are applied when Object::save is called, but unlike
-///   kvdb::DB, they are not atomic: a crash during a save can leave some of
-///   them applied.
+/// - Updates and deletes are applied atomically when Object::save is called,
+///   by applying them to a copy of the file, which then replaces it (see
+///   FileManager::Entry::update).  Where the filesystem cannot clone the file
+///   (APFS, Btrfs and XFS can), each save copies the whole file.
 /// - Iteration is in hash bucket order, not key order, and iteration over a
 ///   Slice scans the whole table.
 /// - Keys use the canonical Key encoding (see codec.hxx), so keys that
@@ -120,7 +210,9 @@ class DB : public nodel::DataSource
     DB* operator = (const DB&) = delete;
     DB* operator = (DB&&) = delete;
 
-    /// If true, Object::save flushes the file to storage before returning.
+    /// If true, Object::save waits for the updated file, and its directory
+    /// entry, to reach storage before returning, so the save is durable as
+    /// well as atomic.
     void set_sync(bool sync) { m_sync = sync; }
 
     DataSource* new_instance(const Object& target, Origin origin) const override {
@@ -330,29 +422,29 @@ inline
 void DB::commit(const Object& target, const Object& data, const KeyList& del_keys) {
     if (!open(target)) return;
 
-    try {
-        auto& m = map();
-        for (const auto& key : del_keys)
-            m.remove(key);
-
-        if (m_update_all) {
-            for (auto& item : data.iter_items())
-                m.put(item.first, item.second);
-        } else {
-            for (auto& item : m_updates)
-                m.put(item.first, item.second);
-        }
-
-        if (m_sync) mp_entry->file.sync();
-    } catch (const std::exception& e) {
-        m_updates.clear();
-        m_update_all = false;
-        report_write_error(e.what());
-        return;
-    }
-
+    bool update_all = m_update_all;
+    auto updates = std::move(m_updates);
     m_updates.clear();
     m_update_all = false;
+    if (del_keys.empty() && !update_all && updates.empty())
+        return;
+
+    try {
+        mp_entry->update([&] (ObjectMap& m) {
+            for (const auto& key : del_keys)
+                m.remove(key);
+
+            if (update_all) {
+                for (auto& item : data.iter_items())
+                    m.put(item.first, item.second);
+            } else {
+                for (auto& item : updates)
+                    m.put(item.first, item.second);
+            }
+        }, m_sync);
+    } catch (const std::exception& e) {
+        report_write_error(e.what());
+    }
 }
 
 } // namespace nodel::htable

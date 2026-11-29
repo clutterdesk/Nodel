@@ -15,7 +15,7 @@ struct Options
     }
 
     DataSource::Options base;
-    bool sync = false;          ///< Flush the file to storage on each save.
+    bool sync = false;          ///< Make each save durable (see DB::set_sync).
     std::string ext = ".htbl";
 };
 
