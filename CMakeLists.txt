@@ -174,6 +174,7 @@ file(GLOB NODEL_TEST_SRC
     test/test_csv.cxx
     test/test_filesystem.cxx
     test/test_hashtable.cxx
+    test/test_htable_db.cxx
     test/test_intern.cxx
     test/test_json.cxx
     test/test_key.cxx
