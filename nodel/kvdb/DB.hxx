@@ -51,7 +51,7 @@ class DB : public nodel::DataSource
 
     Object read_key(const Object&, const Key& k) override;
     void write_key(const Object&, const Key& k, const Object& v) override;
-    void commit(const Object& target, const Object& data, const KeyList& del_keys) override;
+    void commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) override;
 
     class KeyIterator : public nodel::DataSource::KeyIterator
     {
@@ -369,7 +369,7 @@ void DB::write_key(const Object& target, const Key& key, const Object& value) {
 }
 
 inline
-void DB::commit(const Object& target, const Object& data, const KeyList& del_keys) {
+void DB::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
     if (mp_db == nullptr)
         open(m_path.empty()? nodel::filesystem::path(target): m_path, true);
 

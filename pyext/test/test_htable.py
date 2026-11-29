@@ -43,6 +43,15 @@ class TestHTable(unittest.TestCase):
         db = nd.bind(self.uri('r'))
         self.assertEqual(set(nd.iter_keys(db)), {'b'})
 
+    def test_save_with_sync(self):
+        db = nd.bind(self.uri('rw'))
+        db['tea'] = 'FTGFOP'
+        nd.save(db, sync=True)
+        self.assertFalse(nd.is_unsaved(db))
+
+        db = nd.bind(self.uri('r'))
+        self.assertEqual(db['tea'], 'FTGFOP')
+
     def test_filesystem_extension(self):
         db = nd.bind(self.uri('rw'))
         db['tea'] = 'FTGFOP'

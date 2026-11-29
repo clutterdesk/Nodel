@@ -213,6 +213,8 @@ class DB : public nodel::DataSource
     /// If true, Object::save waits for the updated file, and its directory
     /// entry, to reach storage before returning, so the save is durable as
     /// well as atomic.
+    /// - A single save can also be made durable by passing the option
+    ///   @c sync=true to Object::save.
     void set_sync(bool sync) { m_sync = sync; }
 
     DataSource* new_instance(const Object& target, Origin origin) const override {
@@ -229,7 +231,7 @@ class DB : public nodel::DataSource
 
     Object read_key(const Object&, const Key& k) override;
     void write_key(const Object&, const Key& k, const Object& v) override;
-    void commit(const Object& target, const Object& data, const KeyList& del_keys) override;
+    void commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) override;
 
     /// Iterates the pairs of the table whose keys are in a Slice.
     /// - Advancing decodes the next matching pair, which @ref load copies
@@ -419,7 +421,7 @@ void DB::write_key(const Object& target, const Key& key, const Object& value) {
 }
 
 inline
-void DB::commit(const Object& target, const Object& data, const KeyList& del_keys) {
+void DB::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
     if (!open(target)) return;
 
     bool update_all = m_update_all;
@@ -430,6 +432,7 @@ void DB::commit(const Object& target, const Object& data, const KeyList& del_key
         return;
 
     try {
+        bool sync = m_sync || options.get_if("sync"_key, Object{false}).cast<bool>();
         mp_entry->update([&] (ObjectMap& m) {
             for (const auto& key : del_keys)
                 m.remove(key);
@@ -441,7 +444,7 @@ void DB::commit(const Object& target, const Object& data, const KeyList& del_key
                 for (auto& item : updates)
                     m.put(item.first, item.second);
             }
-        }, m_sync);
+        }, sync);
     } catch (const std::exception& e) {
         report_write_error(e.what());
     }

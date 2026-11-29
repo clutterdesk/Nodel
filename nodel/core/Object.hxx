@@ -1110,10 +1110,11 @@ class DataSource
     /// @param target The target holding this DataSource.
     /// @param data The memory representation of this DataSource.
     /// @param del_keys The list of deleted keys.
+    /// @param options The options passed to Object::save().
     /// - This method is called at the end of the Object::save() flow to
     ///   allow the implementation to batch updates.
     /// - This method is only called for *sparse* implementations.
-    virtual void commit(const Object& target, const Object& data, const KeyList& del_keys) {}
+    virtual void commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {}
 
     /// Determine the concrete DataSource for a newly inserted object.
     /// @param parent The parent object (container).
@@ -3880,7 +3881,7 @@ void DataSource::save(const Object& target, const Object& options) {
 
             if (is_sparse()) {
                 // final save notification to support batching
-                commit(target, m_cache, {});
+                commit(target, m_cache, {}, options);
             }
         }
         else if (is_sparse()) {
@@ -3905,7 +3906,7 @@ void DataSource::save(const Object& target, const Object& options) {
 
             // final save notification to support batching
             m_write_failed = false;
-            commit(target, m_cache, deleted_keys);
+            commit(target, m_cache, deleted_keys, options);
             m_write_failed |= write_failed;
         }
 

@@ -169,6 +169,21 @@ TEST(HTableDB, SaveReplacesStaleSwapFile) {
     EXPECT_FALSE(map.get("tea"_key).has_value());
 }
 
+TEST(HTableDB, SaveWithSyncOption) {
+    build_db();
+    Finally finally{ []() { delete_db(); } };
+
+    {
+        Object kst = new DB(test_path, DataSource::Origin::SOURCE);
+        kst.set("tmp"_key, "tmp");
+        kst.save("{'sync': true}"_json);
+        EXPECT_FALSE(kst.is_unsaved());
+    }
+
+    Object kst = new DB(test_path, DataSource::Origin::SOURCE);
+    EXPECT_EQ(kst.get("tmp"_key), "tmp");
+}
+
 TEST(HTableDB, Reopen) {
     Finally finally{ []() { delete_db(); } };
 
