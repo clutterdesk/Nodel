@@ -93,6 +93,25 @@ struct BlockFileError : public NodelException
     BlockFileError(std::string&& msg) : NodelException(std::move(msg)) {}
 };
 
+#ifndef _WIN32
+/////////////////////////////////////////////////////////////////////////////
+/// Waits for the data and metadata of the open file @p fd to reach storage.
+/// - On macOS, fsync only hands the data to the drive, which may hold it in
+///   a volatile cache, so F_FULLFSYNC is used to flush the drive's cache as
+///   well.  It falls back to fsync on filesystems that do not support
+///   F_FULLFSYNC, such as SMB volumes.
+/// @return Zero on success, otherwise -1 with errno set.
+/////////////////////////////////////////////////////////////////////////////
+inline
+int full_fsync(int fd) {
+#ifdef __APPLE__
+    if (::fcntl(fd, F_FULLFSYNC) == 0)
+        return 0;
+#endif
+    return ::fsync(fd);
+}
+#endif
+
 /////////////////////////////////////////////////////////////////////////////
 /// Allocates variable sized blocks from a memory mapped file, in constant
 /// time.
@@ -335,7 +354,9 @@ void BlockFile::close() noexcept {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-/// Writes modified pages to the disk and waits for them to complete.
+/// Writes modified pages, and the file metadata, such as its size, to
+/// storage and waits for them to complete.
+/// - On macOS, the drive's cache is also flushed (see @ref full_fsync).
 /////////////////////////////////////////////////////////////////////////////
 inline
 void BlockFile::sync() {
@@ -344,7 +365,7 @@ void BlockFile::sync() {
     if (!::FlushViewOfFile(mp_map, 0) || !::FlushFileBuffers(m_file))
         raise_os_error("sync");
 #else
-    if (::msync(mp_map, m_size, MS_SYNC) != 0)
+    if (::msync(mp_map, m_size, MS_SYNC) != 0 || full_fsync(m_fd) != 0)
         raise_os_error("sync");
 #endif
 }
@@ -777,7 +798,8 @@ void clone_file(const std::filesystem::path& src, const std::filesystem::path& d
 
 /////////////////////////////////////////////////////////////////////////////
 /// Waits for changes to the entries of directory @p dir, such as a rename,
-/// to reach the disk.  This does nothing on Windows.
+/// to reach storage.  This does nothing on Windows.
+/// - On macOS, the drive's cache is also flushed (see @ref full_fsync).
 /// @throw BlockFileError on failure.
 /////////////////////////////////////////////////////////////////////////////
 inline
@@ -787,7 +809,7 @@ void sync_directory(const std::filesystem::path& dir) {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         throw BlockFileError(std::string{"open failed: "} + std::strerror(errno) + " (" + path.string() + ")");
-    int rc = ::fsync(fd);
+    int rc = full_fsync(fd);
     int err = errno;
     ::close(fd);
     if (rc != 0)

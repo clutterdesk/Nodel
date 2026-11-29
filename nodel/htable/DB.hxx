@@ -41,8 +41,13 @@ class FileManager
         ///   file is reopened.
         /// - If the process exits during the update, the file is either
         ///   unchanged or fully updated, though a swap file may be left
-        ///   behind.  If @p sync is false, the update may be lost, but the
-        ///   file is still not corrupted, if the operating system crashes.
+        ///   behind.
+        /// - If the operating system crashes, or power is lost, the file is
+        ///   either unchanged or fully updated only if @p sync is true, in
+        ///   which case the swap file is flushed to storage before it is
+        ///   renamed, and the rename is flushed before returning.  If @p sync
+        ///   is false, the rename may reach storage before the modified
+        ///   pages, and the file may be corrupted.
         /// - The file is closed during the update, since Windows cannot copy
         ///   or replace a file that is open, so the update invalidates every
         ///   iterator of @ref map.
@@ -192,6 +197,9 @@ void FileManager::close(Entry* p_entry) {
 ///   by applying them to a copy of the file, which then replaces it (see
 ///   FileManager::Entry::update).  Where the filesystem cannot clone the file
 ///   (APFS, Btrfs and XFS can), each save copies the whole file.
+/// - A save is atomic across a process crash.  It is atomic across an
+///   operating system crash or power loss only if it is durable, which is
+///   requested with @ref set_sync, or the @c sync option of Object::save.
 /// - Iteration is in hash bucket order, not key order, and iteration over a
 ///   Slice scans the whole table.
 /// - Keys use the canonical Key encoding (see codec.hxx), so keys that
