@@ -15,7 +15,7 @@ namespace nodel::htable {
 
 /// The typed view of the hash table used by @ref DB.
 template <size_t SizeBytes = 8>
-using BasicObjectMap = HashMap<Key, Object, SizeBytes>;
+using BasicObjectMap = HashMap<Key, Object, BlockFile<SizeBytes>>;
 
 using ObjectMap = BasicObjectMap<>;
 

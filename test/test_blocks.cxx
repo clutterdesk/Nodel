@@ -39,9 +39,10 @@ void check_invariants(const File& f) {
     for (auto b = f.first_in_file(); b != null_fptr; b = f.next_in_file(b)) {
         ASSERT_EQ(b, end);
         ASSERT_EQ((b - File::first_offset) % File::alignment, 0u);
-        ASSERT_EQ(reinterpret_cast<uintptr_t>(f.data(b)) % File::alignment, 0u);
         bool is_free = !f.is_used(b);
         auto size = block_size(f, b);
+        if (size <= (1 << 20))  // stdio storage reads the whole block
+            ASSERT_EQ(reinterpret_cast<uintptr_t>(f.data(b)) % File::alignment, 0u);
         ASSERT_LE(size, File::max_block_size);
         bool too_large = prev_size + size > File::max_block_size;
         ASSERT_FALSE(is_free && prev_free && !too_large) << "adjacent free blocks at " << b;
@@ -118,17 +119,27 @@ struct ThreeBlocks
 
 } // namespace
 
+/// A test configuration: the block size width and the storage.
+template <size_t N, class S>
+struct Config
+{
+    static constexpr size_t value = N;
+    using Storage = S;
+};
+
 template <typename T>
 class BlockFileTest : public ::testing::Test
 {
   protected:
     static constexpr size_t size_bytes = T::value;
-    using File   = BlockFile<size_bytes>;
+    static constexpr bool   is_stream  = std::is_same_v<typename T::Storage, StreamStorage>;
+    using File   = BlockFile<size_bytes, typename T::Storage>;
     using Header = typename File::Header;
 
     void SetUp() override {
         auto info = ::testing::UnitTest::GetInstance()->current_test_info();
-        auto name = std::string{"nodel_test_blocks_"} + info->name() + "_" + std::to_string(size_bytes);
+        auto name = std::string{"nodel_test_blocks_"} + info->name() + "_" + std::to_string(size_bytes) +
+                    (is_stream? "_stream": "_mapped");
         path = std::filesystem::temp_directory_path() / name;
         std::filesystem::remove(path);
     }
@@ -161,17 +172,19 @@ class BlockFileTest : public ::testing::Test
     std::filesystem::path path;
 };
 
-using SizeWidths = ::testing::Types<std::integral_constant<size_t, 2>,
-                                    std::integral_constant<size_t, 4>,
-                                    std::integral_constant<size_t, 8>>;
+using Configs = ::testing::Types<Config<2, MappedStorage>, Config<4, MappedStorage>, Config<8, MappedStorage>,
+                                 Config<2, StreamStorage>, Config<4, StreamStorage>, Config<8, StreamStorage>>;
 
-struct SizeWidthNames
+struct ConfigNames
 {
     template <typename T>
-    static std::string GetName(int) { return std::to_string(T::value) + "byte"; }
+    static std::string GetName(int) {
+        return std::to_string(T::value) + "byte" +
+               (std::is_same_v<typename T::Storage, StreamStorage>? "Stream": "Mapped");
+    }
 };
 
-TYPED_TEST_SUITE(BlockFileTest, SizeWidths, SizeWidthNames);
+TYPED_TEST_SUITE(BlockFileTest, Configs, ConfigNames);
 
 TEST(BlockHeader, Layout) {
     EXPECT_EQ(BlockFile<2>::block_header_size, 4u);
@@ -400,6 +413,7 @@ TYPED_TEST(BlockFileTest, DeallocateRejectsForgedHeader) {
     h.set_block_size(32, true);
     h.set_prev_block_size(forged - a);
     std::memcpy(static_cast<char*>(f.data(a)) + (forged - a - File::block_header_size), &h, sizeof(h));
+    f.sync();  // so that stdio storage reads the forged header
     EXPECT_THROW(f.deallocate(forged), BlockFileError);
     EXPECT_EQ(count_used(f), 2u);
     check_invariants(f);
@@ -893,4 +907,96 @@ TYPED_TEST(BlockFileTest, RandomStress) {
     EXPECT_EQ(count_used(f), live.size());
     for (auto& l : live)
         ASSERT_TRUE(filled(f, l.block, l.size, l.fill));
+}
+
+// Mapped and stdio storage
+
+TYPED_TEST(BlockFileTest, StorageIsInterchangeable) {
+    using File = typename TestFixture::File;
+    constexpr size_t N = TestFixture::size_bytes;
+    using Other = std::conditional_t<TestFixture::is_stream, BlockFile<N, MappedStorage>, BlockFile<N, StreamStorage>>;
+
+    std::vector<FilePtr> blocks;
+    {
+        File f{this->path};
+        for (int i = 0; i < 500; ++i) {
+            auto b = f.allocate((uint64_t)(i * 37 % 300) + 1);
+            fill(f, b, (uint64_t)(i * 37 % 300) + 1, (char)i);
+            blocks.push_back(b);
+        }
+        for (size_t i = 0; i < blocks.size(); i += 2)
+            f.deallocate(blocks[i]);
+        f.set_root(blocks[1]);
+    }
+    {
+        Other g{this->path};
+        check_invariants(g);
+        EXPECT_EQ(g.root(), blocks[1]);
+        for (size_t i = 1; i < blocks.size(); i += 2) {
+            EXPECT_TRUE(filled(g, blocks[i], (i * 37 % 300) + 1, (char)i)) << "block " << i;
+            fill(g, blocks[i], 1, 'z');
+        }
+        g.deallocate(blocks[3]);
+    }
+    File f{this->path};
+    check_invariants(f);
+    EXPECT_EQ(count_used(f), blocks.size() / 2 - 1);
+    EXPECT_TRUE(filled(f, blocks[1], 1, 'z'));
+}
+
+TYPED_TEST(BlockFileTest, DataPointerIsStable) {
+    using File = typename TestFixture::File;
+    File f{this->path};
+    auto a = f.allocate(100);
+    auto b = f.allocate(100);
+    auto p = f.data(a);
+    fill(f, b, 100, 'b');
+    EXPECT_EQ(f.data(a), p);
+    f.deallocate(b);  // deallocating another block keeps the pointer valid
+    EXPECT_EQ(f.data(a), p);
+    EXPECT_TRUE(f.contains(p));
+}
+
+TYPED_TEST(BlockFileTest, FreedDataIsNotWrittenBack) {
+    using File = typename TestFixture::File;
+    {
+        File f{this->path};
+        auto a = f.allocate(100);
+        auto b = f.allocate(100);
+        auto c = f.allocate(100);
+        f.allocate(100);
+        fill(f, b, 100, 'x');  // modified, so stdio storage would write it back
+        f.deallocate(a);
+        f.deallocate(c);
+        f.deallocate(b);  // its data now holds free list links
+        f.sync();
+        check_invariants(f);
+    }
+    File f{this->path};
+    check_invariants(f);
+}
+
+TYPED_TEST(BlockFileTest, ModificationsPersistAcrossCacheTrims) {
+    using File = typename TestFixture::File;
+    constexpr uint64_t size = 1 << 20;
+    if constexpr (File::max_alloc_size < size) {
+        GTEST_SKIP() << "blocks are too small";
+    } else {
+        std::vector<FilePtr> blocks;
+        {
+            File f{this->path};
+            // more than StreamStorage::max_cache_bytes, so the cache is trimmed
+            for (int i = 0; i < 80; ++i) {
+                auto b = f.allocate(size);
+                fill(f, b, size, (char)i);
+                blocks.push_back(b);
+            }
+            if constexpr (TestFixture::is_stream)
+                EXPECT_LE(f.storage().cache_bytes(), StreamStorage::max_cache_bytes + size);
+        }
+        BlockFile<TestFixture::size_bytes, MappedStorage> g{this->path};
+        check_invariants(g);
+        for (size_t i = 0; i < blocks.size(); ++i)
+            EXPECT_TRUE(filled(g, blocks[i], size, (char)i)) << "block " << i;
+    }
 }

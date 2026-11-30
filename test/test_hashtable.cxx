@@ -20,7 +20,8 @@ using Reference = std::map<std::pair<EntryType, std::string>, std::pair<EntryTyp
 
 /// Checks that @p ht holds exactly the pairs in @p ref, by lookup and by
 /// iteration.
-void check_matches(const HashTable<>& ht, const Reference& ref) {
+template <class HT>
+void check_matches(const HT& ht, const Reference& ref) {
     ASSERT_EQ(ht.size(), ref.size());
     for (auto& [key, value] : ref) {
         auto got = ht.get({key.first, key.second});
@@ -482,5 +483,88 @@ TEST_F(HashTableTest, RandomAgainstReference) {
     }
     reopen();
     HashTable ht{file, file.root()};
+    check_matches(ht, ref);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+// Hash tables in a block file accessed with stdio
+/////////////////////////////////////////////////////////////////////////////
+
+namespace {
+
+struct TempPath
+{
+    explicit TempPath(const std::string& name)
+      : path{std::filesystem::temp_directory_path() / ("nodel_test_hashtable_" + name)} {
+        std::filesystem::remove(path);
+    }
+    ~TempPath() { std::filesystem::remove(path); }
+    std::filesystem::path path;
+};
+
+/// Applies random puts and removes to a table in a @p File, and checks it,
+/// and the same file reopened with memory mapping, against a reference.
+template <class File>
+void random_against_reference(const std::filesystem::path& path) {
+    Reference ref;
+    std::mt19937 rng{11};
+    {
+        File file{path};
+        auto root = HashTable<File>::create(file);
+        file.set_root(root);
+        HashTable ht{file, root};
+        for (int i = 0; i < 50000; ++i) {
+            EntryType key_type = (EntryType)(rng() % 3);
+            std::string key = "k" + std::to_string(rng() % 5000);
+            if (rng() % 10 < 6) {
+                EntryType value_type = (EntryType)(rng() % 256);
+                std::string value(rng() % 300, (char)('a' + rng() % 26));
+                bool fresh = ref.count({key_type, key}) == 0;
+                ASSERT_EQ(ht.put({key_type, key}, {value_type, value}), fresh);
+                ref[{key_type, key}] = {value_type, value};
+            } else {
+                ASSERT_EQ(ht.remove({key_type, key}), ref.erase({key_type, key}) == 1);
+            }
+        }
+        check_matches(ht, ref);
+        ASSERT_NO_THROW(file.validate());
+    }
+    {
+        File file{path};
+        check_matches(HashTable{file, file.root()}, ref);
+    }
+    BlockFile<File::size_bytes> mapped{path};
+    ASSERT_NO_THROW(mapped.validate());
+    check_matches(HashTable{mapped, mapped.root()}, ref);
+}
+
+} // namespace
+
+TEST(HashTableStream, RandomAgainstReference) {
+    TempPath tmp{"stream_random"};
+    random_against_reference<StreamBlockFile<>>(tmp.path);
+}
+
+TEST(HashTableStream, RandomAgainstReference4Byte) {
+    TempPath tmp{"stream_random_4"};
+    random_against_reference<StreamBlockFile<4>>(tmp.path);
+}
+
+TEST(HashTableStream, ArgumentsReferringToFile) {
+    TempPath tmp{"stream_arguments"};
+    StreamBlockFile<> file{tmp.path};
+    HashTable ht{file, HashTable<StreamBlockFile<>>::create(file)};
+    ht.put({1, "source key"}, {2, "source value"});
+
+    // put many pairs whose value is a view into a cached block, so that
+    // buckets move, the table rehashes, and blocks are dropped from the cache
+    Reference ref;
+    ref[{1, "source key"}] = {2, "source value"};
+    for (int i = 0; i < 3000; ++i) {
+        auto value = *ht.get({1, "source key"});
+        ASSERT_TRUE(file.contains(value.data.data()));
+        ht.put({3, std::to_string(i)}, value);
+        ref[{3, std::to_string(i)}] = {2, "source value"};
+    }
     check_matches(ht, ref);
 }
