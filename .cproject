@@ -524,7 +524,7 @@
 						</toolChain>
 					</folderInfo>
 					<sourceEntries>
-						<entry excluding="basic.cxx|find.cxx|rocksdb.cxx" flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name="examples"/>
+						<entry excluding="find.cxx|rocksdb.cxx|basic.cxx" flags="VALUE_WORKSPACE_PATH" kind="sourcePath" name="examples"/>
 					</sourceEntries>
 				</configuration>
 			</storageModule>
