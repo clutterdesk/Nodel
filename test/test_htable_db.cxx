@@ -16,7 +16,7 @@
 
 using namespace nodel;
 
-using DB = nodel::htable::DB;
+using DB = nodel::htable::DB<>;
 using nodel::htable::BlockFile;
 using nodel::htable::ObjectMap;
 
@@ -29,7 +29,7 @@ const char* swap_path = "test_data/test.htbl.swap";
 /// if needed.  The file must not be open through a DB at the same time.
 template <class Func>
 void with_map(Func&& func) {
-    BlockFile file{test_path};
+    BlockFile<> file{test_path};
     if (file.root() == htable::null_fptr)
         file.set_root(ObjectMap::create(file));
     ObjectMap map{file, file.root()};
@@ -122,7 +122,7 @@ TEST(HTableDB, FailedUpdateLeavesFileUnchanged) {
     build_db();
     Finally finally{ []() { delete_db(); } };
 
-    auto& fm = htable::FileManager::get_instance();
+    auto& fm = htable::FileManager<>::get_instance();
     auto p_entry = fm.open(test_path);
     Finally close{ [&] () { fm.close(p_entry); } };
 
@@ -162,7 +162,7 @@ TEST(HTableDB, SaveReplacesStaleSwapFile) {
         EXPECT_FALSE(std::filesystem::exists(swap_path));
     }
 
-    BlockFile file{test_path};
+    BlockFile<> file{test_path};
     file.validate();
     ObjectMap map{file, file.root()};
     EXPECT_EQ(*map.get("tmp"_key), "tmp");
@@ -196,7 +196,7 @@ TEST(HTableDB, Reopen) {
     }
 
     {
-        BlockFile file{test_path};
+        BlockFile<> file{test_path};
         file.validate();
         ObjectMap map{file, file.root()};
         EXPECT_EQ(map.size(), 1001UL);
@@ -343,6 +343,121 @@ TEST(HTableDB, FilesystemIntegration) {
     ASSERT_TRUE(test_data.get("test.htbl"_key) != nil);
     ASSERT_TRUE(test_data.get("test.htbl"_key).data_source<DB>() != nullptr);
     EXPECT_EQ(test_data.get("test.htbl"_key).get("tea"_key), "tea");
+}
+
+// Narrower block size widths
+
+template <size_t N>
+void test_size_bytes() {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+
+    {
+        Object db = new htable::DB<N>(test_path, DataSource::Origin::SOURCE);
+        db.set("x"_key, 1);
+        db.set("tea"_key, "tea");
+        db.set("list"_key, "[1, 2, 3]"_json);
+        db.save();
+    }
+    {
+        BlockFile<N> file{test_path};
+        EXPECT_NO_THROW(file.validate());
+    }
+
+    Object db = new htable::DB<N>(test_path, DataSource::Origin::SOURCE);
+    EXPECT_EQ(db.get("x"_key), 1);
+    EXPECT_EQ(db.get("tea"_key), "tea");
+    EXPECT_EQ(db.get("list"_key).to_json(), "[1, 2, 3]");
+
+    // the file can only be opened with the width it was created with
+    if constexpr (N != 2) EXPECT_THROW(Object{new htable::DB<2>(test_path, DataSource::Origin::SOURCE)}, DataSourceError);
+    if constexpr (N != 4) EXPECT_THROW(Object{new htable::DB<4>(test_path, DataSource::Origin::SOURCE)}, DataSourceError);
+    if constexpr (N != 8) EXPECT_THROW(Object{new htable::DB<8>(test_path, DataSource::Origin::SOURCE)}, DataSourceError);
+}
+
+TEST(HTableDB, SizeBytes2) { test_size_bytes<2>(); }
+TEST(HTableDB, SizeBytes4) { test_size_bytes<4>(); }
+TEST(HTableDB, SizeBytes8) { test_size_bytes<8>(); }
+
+TEST(HTableDB, SizeBytes2RejectsLargeValue) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+
+    Object db = new htable::DB<2>(test_path, DataSource::Origin::SOURCE);
+    db.set("x"_key, 1);
+    db.save();
+
+    db.set("big"_key, std::string(BlockFile<2>::max_block_size, 'b'));
+    EXPECT_THROW(db.save(), DataSourceError);
+
+    // the failed save left the file unchanged
+    Object db_2 = new htable::DB<2>(test_path, DataSource::Origin::SOURCE);
+    EXPECT_EQ(db_2.get("x"_key), 1);
+    EXPECT_TRUE(db_2.get("big"_key) == nil);
+}
+
+TEST(HTableDB, ConfigureSizeBytes) {
+    delete_db();
+    Finally finally{ []() { delete_db(); nodel::htable::configure(); } };
+
+    nodel::htable::Options options;
+    options.size_bytes = 4;
+    nodel::htable::configure(options);
+    {
+        Object db = nodel::bind(String{"htable://?perm=rw&path="} + test_path, "{'x': 1}"_json);
+        EXPECT_NE(db.data_source<htable::DB<4>>(), nullptr);
+        db.save();
+    }
+    {
+        BlockFile<4> file{test_path};
+        EXPECT_NO_THROW(file.validate());
+    }
+    Object db = new htable::DB<4>(test_path, DataSource::Origin::SOURCE);
+    EXPECT_EQ(db.get("x"_key), 1);
+
+    options.size_bytes = 3;
+    EXPECT_THROW(nodel::htable::configure(options), std::invalid_argument);
+}
+
+TEST(HTableDB, UriSizeBytesAndDetection) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    nodel::htable::configure();
+
+    auto uri = String{"htable://?perm=rw&path="} + test_path;
+    {
+        Object db = nodel::bind(uri + "&size_bytes=2", "{'x': 1}"_json);
+        EXPECT_NE(db.data_source<htable::DB<2>>(), nullptr);
+        db.save();
+    }
+    EXPECT_EQ(htable::size_bytes_of(std::filesystem::path{test_path}), 2u);
+
+    // an existing file is bound with its own width
+    Object db = nodel::bind(uri);
+    EXPECT_NE(db.data_source<htable::DB<2>>(), nullptr);
+    EXPECT_EQ(db.get("x"_key), 1);
+
+    EXPECT_THROW(nodel::bind(uri + "&size_bytes=3"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&size_bytes=four"), std::invalid_argument);
+}
+
+TEST(HTableDB, DirectoryDetectsSizeBytes) {
+    delete_db();
+    Finally finally{ []() { delete_db(); nodel::htable::configure(); } };
+    {
+        Object db = new htable::DB<4>(test_path, DataSource::Origin::SOURCE);
+        db.set("tea"_key, "tea");
+        db.save();
+    }
+
+    nodel::htable::configure();
+    using namespace nodel::filesystem;
+    auto wd = std::filesystem::current_path() / "test_data";
+    Object test_data = new Directory(new Registry{default_registry()}, wd, DataSource::Origin::SOURCE);
+    auto db = test_data.get("test.htbl"_key);
+    ASSERT_TRUE(db != nil);
+    EXPECT_NE(db.data_source<htable::DB<4>>(), nullptr);
+    EXPECT_EQ(db.get("tea"_key), "tea");
 }
 
 } // end namespace

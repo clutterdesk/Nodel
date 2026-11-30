@@ -261,7 +261,7 @@ class HashMapTest : public ::testing::Test
     }
 
     std::filesystem::path path;
-    BlockFile file;
+    BlockFile<> file;
 };
 
 TEST_F(HashMapTest, StringToInt) {
@@ -324,7 +324,7 @@ TEST_F(HashMapTest, PersistsAcrossReopen) {
 }
 
 TEST_F(HashMapTest, WidthsShareKeys) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     HashMap<int32_t, std::string> narrow{file, root};
     HashMap<int64_t, std::string> wide{file, root};
     narrow.put(5, "five");
@@ -337,7 +337,7 @@ TEST_F(HashMapTest, WidthsShareKeys) {
 }
 
 TEST_F(HashMapTest, WrongValueTypeThrows) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     HashMap<std::string, std::string> strings{file, root};
     HashMap<std::string, int64_t> ints{file, root};
     strings.put("k", "not an integer");
@@ -346,7 +346,7 @@ TEST_F(HashMapTest, WrongValueTypeThrows) {
 }
 
 TEST_F(HashMapTest, MixedKeyTypesInOneTable) {
-    HashTable table{file, HashTable::create(file)};
+    HashTable table{file, HashTable<>::create(file)};
     HashMap<int64_t, std::string> by_int{table};
     HashMap<std::string, std::string> by_string{table};
     HashMap<bool, std::string> by_bool{table};

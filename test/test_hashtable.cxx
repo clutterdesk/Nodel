@@ -20,7 +20,7 @@ using Reference = std::map<std::pair<EntryType, std::string>, std::pair<EntryTyp
 
 /// Checks that @p ht holds exactly the pairs in @p ref, by lookup and by
 /// iteration.
-void check_matches(const HashTable& ht, const Reference& ref) {
+void check_matches(const HashTable<>& ht, const Reference& ref) {
     ASSERT_EQ(ht.size(), ref.size());
     for (auto& [key, value] : ref) {
         auto got = ht.get({key.first, key.second});
@@ -41,7 +41,7 @@ void check_matches(const HashTable& ht, const Reference& ref) {
     ASSERT_EQ(n, ref.size());
 }
 
-size_t count_used_blocks(const BlockFile& f) { return (size_t)std::distance(f.begin(), f.end()); }
+size_t count_used_blocks(const BlockFile<>& f) { return (size_t)std::distance(f.begin(), f.end()); }
 
 } // namespace
 
@@ -156,31 +156,31 @@ class HashTableTest : public ::testing::Test
     }
 
     std::filesystem::path path;
-    BlockFile file;
+    BlockFile<> file;
 };
 
 TEST_F(HashTableTest, CreateEmpty) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     HashTable ht{file, root};
     EXPECT_EQ(ht.root(), root);
     EXPECT_TRUE(ht.empty());
     EXPECT_EQ(ht.size(), 0u);
-    EXPECT_EQ(ht.bucket_count(), HashTable::min_bucket_count);
+    EXPECT_EQ(ht.bucket_count(), HashTable<>::min_bucket_count);
     EXPECT_EQ(ht.begin(), ht.end());
     EXPECT_FALSE(ht.get({0, "x"}).has_value());
     EXPECT_EQ(count_used_blocks(file), 2u);  // root and bucket array; no buckets
 }
 
 TEST_F(HashTableTest, CreateRoundsBucketCount) {
-    EXPECT_EQ(HashTable(file, HashTable::create(file, 0)).bucket_count(), 16u);
-    EXPECT_EQ(HashTable(file, HashTable::create(file, 17)).bucket_count(), 32u);
-    EXPECT_EQ(HashTable(file, HashTable::create(file, 100)).bucket_count(), 128u);
-    EXPECT_EQ(HashTable(file, HashTable::create(file, 1024)).bucket_count(), 1024u);
-    EXPECT_THROW(HashTable::create(file, uint64_t{1} << 60), BlockFileError);
+    EXPECT_EQ(HashTable(file, HashTable<>::create(file, 0)).bucket_count(), 16u);
+    EXPECT_EQ(HashTable(file, HashTable<>::create(file, 17)).bucket_count(), 32u);
+    EXPECT_EQ(HashTable(file, HashTable<>::create(file, 100)).bucket_count(), 128u);
+    EXPECT_EQ(HashTable(file, HashTable<>::create(file, 1024)).bucket_count(), 1024u);
+    EXPECT_THROW(HashTable<>::create(file, uint64_t{1} << 60), BlockFileError);
 }
 
 TEST_F(HashTableTest, PutAndGet) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     EXPECT_TRUE(ht.put({1, "apple"}, {10, "red"}));
     EXPECT_TRUE(ht.put({1, "banana"}, {11, "yellow"}));
     EXPECT_EQ(ht.size(), 2u);
@@ -195,7 +195,7 @@ TEST_F(HashTableTest, PutAndGet) {
 }
 
 TEST_F(HashTableTest, TypeIsPartOfKey) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     EXPECT_TRUE(ht.put({1, "k"}, {0, "one"}));
     EXPECT_TRUE(ht.put({2, "k"}, {0, "two"}));
     EXPECT_EQ(ht.size(), 2u);
@@ -205,7 +205,7 @@ TEST_F(HashTableTest, TypeIsPartOfKey) {
 }
 
 TEST_F(HashTableTest, ReplaceSameSizeInPlace) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({1, "k"}, {5, "aaaa"});
     auto before = ht.get({1, "k"})->data.data();
     EXPECT_FALSE(ht.put({1, "k"}, {6, "bbbb"}));
@@ -217,7 +217,7 @@ TEST_F(HashTableTest, ReplaceSameSizeInPlace) {
 }
 
 TEST_F(HashTableTest, ReplaceDifferentSize) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({1, "a"}, {0, "short"});
     ht.put({1, "b"}, {0, "other"});
     EXPECT_FALSE(ht.put({1, "a"}, {0, "a much longer value than before"}));
@@ -229,7 +229,7 @@ TEST_F(HashTableTest, ReplaceDifferentSize) {
 }
 
 TEST_F(HashTableTest, EmptyAndBinaryKeys) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     std::string binary{"\0\1\2\0", 4};
     EXPECT_TRUE(ht.put({0, ""}, {0, "empty key"}));
     EXPECT_TRUE(ht.put({0, binary}, {0, binary}));
@@ -241,7 +241,7 @@ TEST_F(HashTableTest, EmptyAndBinaryKeys) {
 }
 
 TEST_F(HashTableTest, Remove) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({1, "a"}, {0, "1"});
     ht.put({1, "b"}, {0, "2"});
     ht.put({1, "c"}, {0, "3"});
@@ -255,7 +255,7 @@ TEST_F(HashTableTest, Remove) {
 }
 
 TEST_F(HashTableTest, RemoveFreesEmptyBuckets) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     for (int i = 0; i < 20; ++i)
         ht.put({0, std::to_string(i)}, {0, "v"});
     EXPECT_GT(count_used_blocks(file), 2u);
@@ -267,31 +267,31 @@ TEST_F(HashTableTest, RemoveFreesEmptyBuckets) {
 }
 
 TEST_F(HashTableTest, RehashDoublesBuckets) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     Reference ref;
-    uint64_t limit = HashTable::max_load * HashTable::min_bucket_count;
+    uint64_t limit = HashTable<>::max_load * HashTable<>::min_bucket_count;
     for (uint64_t i = 0; i < limit; ++i) {
         ht.put({0, "key" + std::to_string(i)}, {1, "value" + std::to_string(i)});
         ref[{0, "key" + std::to_string(i)}] = {1, "value" + std::to_string(i)};
     }
-    EXPECT_EQ(ht.bucket_count(), HashTable::min_bucket_count);
+    EXPECT_EQ(ht.bucket_count(), HashTable<>::min_bucket_count);
     ht.put({0, "one more"}, {1, "!"});
     ref[{0, "one more"}] = {1, "!"};
-    EXPECT_EQ(ht.bucket_count(), 2 * HashTable::min_bucket_count);
+    EXPECT_EQ(ht.bucket_count(), 2 * HashTable<>::min_bucket_count);
     check_matches(ht, ref);
 
     for (int i = 0; i < 10000; ++i) {
         ht.put({2, std::to_string(i)}, {3, std::string(i % 50, 'x')});
         ref[{2, std::to_string(i)}] = {3, std::string(i % 50, 'x')};
     }
-    EXPECT_LE(ht.size(), HashTable::max_load * ht.bucket_count());
+    EXPECT_LE(ht.size(), HashTable<>::max_load * ht.bucket_count());
     check_matches(ht, ref);
 }
 
 TEST_F(HashTableTest, BucketGrowsBeyondInitialCapacity) {
     // values far larger than the minimum bucket capacity force each bucket to
     // move to a larger block, repeatedly where keys share a bucket
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     Reference ref;
     for (int i = 0; i < 30; ++i) {
         std::string value(1000 + i, (char)('a' + i));
@@ -302,7 +302,7 @@ TEST_F(HashTableTest, BucketGrowsBeyondInitialCapacity) {
 }
 
 TEST_F(HashTableTest, LargeEntriesUseLongHeader) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     std::string big(entry::max_short_size + 100, 'B');
     std::string big_key(entry::max_short_size + 1, 'K');
     EXPECT_TRUE(ht.put({1, "big value"}, {2, big}));
@@ -316,7 +316,7 @@ TEST_F(HashTableTest, LargeEntriesUseLongHeader) {
 }
 
 TEST_F(HashTableTest, ArgumentsReferringToFile) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({1, "source key"}, {2, "source value"});
 
     // put many pairs whose key and value are views into the mapped file, so
@@ -340,7 +340,7 @@ TEST_F(HashTableTest, ArgumentsReferringToFile) {
 }
 
 TEST_F(HashTableTest, IteratorPostIncrement) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({0, "only"}, {0, "one"});
     auto it = ht.begin();
     auto prev = it++;
@@ -351,7 +351,7 @@ TEST_F(HashTableTest, IteratorPostIncrement) {
 TEST_F(HashTableTest, PersistsAcrossReopen) {
     Reference ref;
     {
-        auto root = HashTable::create(file);
+        auto root = HashTable<>::create(file);
         file.set_root(root);
         HashTable ht{file, root};
         for (int i = 0; i < 1000; ++i) {
@@ -366,8 +366,8 @@ TEST_F(HashTableTest, PersistsAcrossReopen) {
 }
 
 TEST_F(HashTableTest, MultipleTablesInOneFile) {
-    HashTable a{file, HashTable::create(file)};
-    HashTable b{file, HashTable::create(file)};
+    HashTable a{file, HashTable<>::create(file)};
+    HashTable b{file, HashTable<>::create(file)};
     for (int i = 0; i < 500; ++i) {
         a.put({0, std::to_string(i)}, {0, "a"});
         b.put({0, std::to_string(i * 2)}, {0, "b"});
@@ -383,7 +383,7 @@ TEST_F(HashTableTest, MultipleTablesInOneFile) {
 }
 
 TEST_F(HashTableTest, Clear) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     for (int i = 0; i < 100; ++i)
         ht.put({0, std::to_string(i)}, {0, "v"});
     auto buckets = ht.bucket_count();
@@ -397,7 +397,7 @@ TEST_F(HashTableTest, Clear) {
 }
 
 TEST_F(HashTableTest, DestroyFreesEveryBlock) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     file.set_root(root);
     HashTable ht{file, root};
     for (int i = 0; i < 1000; ++i)
@@ -408,7 +408,7 @@ TEST_F(HashTableTest, DestroyFreesEveryBlock) {
 }
 
 TEST_F(HashTableTest, RejectsInvalidRoot) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     auto small = file.allocate(8);
     EXPECT_THROW(HashTable(file, null_fptr), BlockFileError);
     EXPECT_THROW(HashTable(file, small), BlockFileError);       // too small for a header
@@ -423,7 +423,7 @@ TEST_F(HashTableTest, RejectsInvalidRoot) {
 }
 
 TEST_F(HashTableTest, RejectsCorruptHeader) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     auto& hdr = *static_cast<TableHeader*>(file.data(root));
 
     hdr.version = TableHeader::current_version + 1;
@@ -434,7 +434,7 @@ TEST_F(HashTableTest, RejectsCorruptHeader) {
     EXPECT_THROW(HashTable(file, root), BlockFileError);
     hdr.bucket_count = 1024;  // larger than the bucket array
     EXPECT_THROW(HashTable(file, root), BlockFileError);
-    hdr.bucket_count = HashTable::min_bucket_count;
+    hdr.bucket_count = HashTable<>::min_bucket_count;
 
     auto buckets = hdr.buckets;
     hdr.buckets = null_fptr;
@@ -444,7 +444,7 @@ TEST_F(HashTableTest, RejectsCorruptHeader) {
 }
 
 TEST_F(HashTableTest, CorruptBucketThrows) {
-    HashTable ht{file, HashTable::create(file)};
+    HashTable ht{file, HashTable<>::create(file)};
     ht.put({1, "k"}, {2, "v"});
     // bucket: [used][key header]["k"][value header]["v"]; overwrite the key size
     auto value = ht.get({1, "k"})->data.data();
@@ -459,7 +459,7 @@ TEST_F(HashTableTest, CorruptBucketThrows) {
 }
 
 TEST_F(HashTableTest, RandomAgainstReference) {
-    auto root = HashTable::create(file);
+    auto root = HashTable<>::create(file);
     file.set_root(root);
     Reference ref;
     std::mt19937 rng{7};

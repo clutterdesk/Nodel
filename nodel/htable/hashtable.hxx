@@ -129,7 +129,14 @@ struct BucketHeader
 /// - When the number of keys exceeds @ref max_load times the number of
 ///   buckets, the number of buckets is doubled and every pair is rehashed.
 /// - The class is not synchronized.
+/// @tparam SizeBytes The block size width of the @ref BlockFile: 2, 4 or 8.
+///   Every block of the table must fit in BlockFile::max_alloc_size, which
+///   limits the size of a bucket, and so of a key / value pair, and the
+///   number of buckets.  With 2-byte sizes, a bucket is less than 512 KiB,
+///   and there are at most 32,768 buckets, so a table holds about 65,536
+///   keys before a rehash fails.  Exceeding a limit throws BlockFileError.
 /////////////////////////////////////////////////////////////////////////////
+template <size_t SizeBytes = 8>
 class HashTable
 {
   public:
@@ -169,10 +176,10 @@ class HashTable
 
     /// Creates an empty hash table in @p file, with at least @p bucket_count
     /// buckets, and returns the file pointer of its root block.
-    static FilePtr create(BlockFile& file, uint64_t bucket_count = min_bucket_count);
+    static FilePtr create(BlockFile<SizeBytes>& file, uint64_t bucket_count = min_bucket_count);
 
     /// Opens the hash table whose root block is @p root.
-    HashTable(BlockFile& file, FilePtr root);
+    HashTable(BlockFile<SizeBytes>& file, FilePtr root);
 
     FilePtr  root() const         { return m_root; }
     uint64_t size() const         { return table().count; }
@@ -227,12 +234,12 @@ class HashTable
 
     static uint64_t round_bucket_count(uint64_t n) { return std::bit_ceil(std::max(n, min_bucket_count)); }
 
-    BlockFile* mp_file;
+    BlockFile<SizeBytes>* mp_file;
     FilePtr    m_root;
 };
 
-inline
-FilePtr HashTable::create(BlockFile& file, uint64_t bucket_count) {
+template <size_t SizeBytes>
+FilePtr HashTable<SizeBytes>::create(BlockFile<SizeBytes>& file, uint64_t bucket_count) {
     if (bucket_count > (uint64_t{1} << 56))
         throw BlockFileError("too many hash table buckets");
     bucket_count = round_bucket_count(bucket_count);
@@ -250,8 +257,8 @@ FilePtr HashTable::create(BlockFile& file, uint64_t bucket_count) {
     return root;
 }
 
-inline
-HashTable::HashTable(BlockFile& file, FilePtr root) : mp_file{&file}, m_root{root} {
+template <size_t SizeBytes>
+HashTable<SizeBytes>::HashTable(BlockFile<SizeBytes>& file, FilePtr root) : mp_file{&file}, m_root{root} {
     if (!file.is_used(root) || file.capacity(root) < sizeof(TableHeader))
         throw BlockFileError("not a hash table: " + std::to_string(root));
     auto& hdr = table();
@@ -264,15 +271,15 @@ HashTable::HashTable(BlockFile& file, FilePtr root) : mp_file{&file}, m_root{roo
         throw BlockFileError("corrupt hash table header: " + std::to_string(root));
 }
 
-inline
-std::optional<Entry> HashTable::get(const Entry& key) const {
+template <size_t SizeBytes>
+std::optional<Entry> HashTable<SizeBytes>::get(const Entry& key) const {
     if (auto match = find(bucket_at(slot_of(entry::hash(key))), key))
         return match->value;
     return std::nullopt;
 }
 
-inline
-bool HashTable::put(const Entry& key, const Entry& value) {
+template <size_t SizeBytes>
+bool HashTable<SizeBytes>::put(const Entry& key, const Entry& value) {
     if (key.data.size() > entry::max_size || value.data.size() > entry::max_size)
         throw BlockFileError("hash table entry too large");
 
@@ -306,8 +313,8 @@ bool HashTable::put(const Entry& key, const Entry& value) {
     return inserted;
 }
 
-inline
-bool HashTable::remove(const Entry& key) {
+template <size_t SizeBytes>
+bool HashTable<SizeBytes>::remove(const Entry& key) {
     auto slot = slot_of(entry::hash(key));
     FilePtr bucket = bucket_at(slot);
     auto match = find(bucket, key);
@@ -323,8 +330,8 @@ bool HashTable::remove(const Entry& key) {
     return true;
 }
 
-inline
-void HashTable::clear() {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::clear() {
     auto n = bucket_count();
     for (uint64_t slot = 0; slot < n; ++slot) {
         if (auto bucket = bucket_at(slot); bucket != null_fptr) {
@@ -335,8 +342,8 @@ void HashTable::clear() {
     table().count = 0;
 }
 
-inline
-void HashTable::destroy() {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::destroy() {
     clear();
     mp_file->deallocate(table().buckets);
     mp_file->deallocate(m_root);
@@ -345,16 +352,16 @@ void HashTable::destroy() {
 
 /// Returns the number of bytes of entries in @p bucket, checked against the
 /// capacity of its block.
-inline
-uint64_t HashTable::used(FilePtr bucket) const {
+template <size_t SizeBytes>
+uint64_t HashTable<SizeBytes>::used(FilePtr bucket) const {
     auto n = bucket_header(bucket).used;
     if (n > mp_file->capacity(bucket) - sizeof(BucketHeader))
         throw BlockFileError("corrupt hash table bucket: " + std::to_string(bucket));
     return n;
 }
 
-inline
-std::optional<HashTable::Match> HashTable::find(FilePtr bucket, const Entry& key) const {
+template <size_t SizeBytes>
+std::optional<typename HashTable<SizeBytes>::Match> HashTable<SizeBytes>::find(FilePtr bucket, const Entry& key) const {
     if (bucket == null_fptr)
         return std::nullopt;
 
@@ -376,8 +383,8 @@ std::optional<HashTable::Match> HashTable::find(FilePtr bucket, const Entry& key
 /// bucket to a larger block if it is full.
 /// - @p key and @p value must not refer to the mapped file.
 /////////////////////////////////////////////////////////////////////////////
-inline
-void HashTable::append(FilePtr array, uint64_t slot, const Entry& key, const Entry& value) {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::append(FilePtr array, uint64_t slot, const Entry& key, const Entry& value) {
     uint64_t length = entry::encoded_size(key) + entry::encoded_size(value);
     FilePtr bucket = slots(array)[slot];
     uint64_t n = bucket == null_fptr? 0: used(bucket);
@@ -402,8 +409,8 @@ void HashTable::append(FilePtr array, uint64_t slot, const Entry& key, const Ent
     bucket_header(bucket).used = n + length;
 }
 
-inline
-void HashTable::erase(FilePtr bucket, const Match& match) {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::erase(FilePtr bucket, const Match& match) {
     auto p = entries(bucket);
     auto n = used(bucket);
     auto end = match.offset + match.length;
@@ -411,8 +418,8 @@ void HashTable::erase(FilePtr bucket, const Match& match) {
     bucket_header(bucket).used = n - match.length;
 }
 
-inline
-FilePtr HashTable::allocate_array(uint64_t count) {
+template <size_t SizeBytes>
+FilePtr HashTable<SizeBytes>::allocate_array(uint64_t count) {
     FilePtr array = mp_file->allocate(count * sizeof(FilePtr));
     std::memset(mp_file->data(array), 0, count * sizeof(FilePtr));
     return array;
@@ -423,8 +430,8 @@ FilePtr HashTable::allocate_array(uint64_t count) {
 /// - Each old bucket is copied out of the file before its pairs are
 ///   appended, since appending remaps the file.
 /////////////////////////////////////////////////////////////////////////////
-inline
-void HashTable::rehash(uint64_t new_bucket_count) {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::rehash(uint64_t new_bucket_count) {
     FilePtr new_array = allocate_array(new_bucket_count);
     FilePtr old_array = table().buckets;
     uint64_t old_bucket_count = table().bucket_count;
@@ -455,8 +462,8 @@ void HashTable::rehash(uint64_t new_bucket_count) {
     hdr.bucket_count = new_bucket_count;
 }
 
-inline
-HashTable::Iterator::value_type HashTable::Iterator::operator * () const {
+template <size_t SizeBytes>
+typename HashTable<SizeBytes>::Iterator::value_type HashTable<SizeBytes>::Iterator::operator * () const {
     FilePtr bucket = mp_table->bucket_at(m_slot);
     auto p = mp_table->entries(bucket);
     auto n = mp_table->used(bucket);
@@ -466,8 +473,8 @@ HashTable::Iterator::value_type HashTable::Iterator::operator * () const {
     return {k, v};
 }
 
-inline
-HashTable::Iterator& HashTable::Iterator::operator ++ () {
+template <size_t SizeBytes>
+typename HashTable<SizeBytes>::Iterator& HashTable<SizeBytes>::Iterator::operator ++ () {
     FilePtr bucket = mp_table->bucket_at(m_slot);
     auto p = mp_table->entries(bucket);
     auto n = mp_table->used(bucket);
@@ -484,8 +491,8 @@ HashTable::Iterator& HashTable::Iterator::operator ++ () {
 }
 
 /// Advances to the first pair at or after the current slot.
-inline
-void HashTable::Iterator::settle() {
+template <size_t SizeBytes>
+void HashTable<SizeBytes>::Iterator::settle() {
     auto n = mp_table->bucket_count();
     while (m_slot < n) {
         FilePtr bucket = mp_table->bucket_at(m_slot);
@@ -503,8 +510,10 @@ void HashTable::Iterator::settle() {
 /// - Iteration requires that @p K is @ref Decodable.
 /// - If @p V is a view type, such as @c std::string_view, decoded values
 ///   refer to the mapped file, and are invalidated by any modification.
+/// @tparam SizeBytes The block size width of the @ref BlockFile (see
+///   @ref HashTable).
 /////////////////////////////////////////////////////////////////////////////
-template <Encodable K, class V>
+template <Encodable K, class V, size_t SizeBytes = 8>
 requires Encodable<V> && Decodable<V>
 class HashMap
 {
@@ -523,7 +532,7 @@ class HashMap
         using reference         = value_type;
 
         Iterator() = default;
-        explicit Iterator(HashTable::Iterator it) : m_it{it} {}
+        explicit Iterator(typename HashTable<SizeBytes>::Iterator it) : m_it{it} {}
 
         value_type operator * () const requires Decodable<K> {
             auto [key, value] = *m_it;
@@ -535,19 +544,19 @@ class HashMap
         bool operator == (const Iterator& other) const = default;
 
       private:
-        HashTable::Iterator m_it;
+        typename HashTable<SizeBytes>::Iterator m_it;
     };
 
     /// Creates an empty table in @p file, and returns its root block.
-    static FilePtr create(BlockFile& file, uint64_t bucket_count = HashTable::min_bucket_count) {
-        return HashTable::create(file, bucket_count);
+    static FilePtr create(BlockFile<SizeBytes>& file, uint64_t bucket_count = HashTable<SizeBytes>::min_bucket_count) {
+        return HashTable<SizeBytes>::create(file, bucket_count);
     }
 
-    HashMap(BlockFile& file, FilePtr root) : m_table{file, root} {}
-    explicit HashMap(const HashTable& table) : m_table{table} {}
+    HashMap(BlockFile<SizeBytes>& file, FilePtr root) : m_table{file, root} {}
+    explicit HashMap(const HashTable<SizeBytes>& table) : m_table{table} {}
 
-    HashTable&       table()       { return m_table; }
-    const HashTable& table() const { return m_table; }
+    HashTable<SizeBytes>&       table()       { return m_table; }
+    const HashTable<SizeBytes>& table() const { return m_table; }
     FilePtr          root() const  { return m_table.root(); }
     uint64_t         size() const  { return m_table.size(); }
     bool             empty() const { return m_table.empty(); }
@@ -584,7 +593,7 @@ class HashMap
     Iterator end() const requires Decodable<K>   { return Iterator{m_table.end()}; }
 
   private:
-    HashTable m_table;
+    HashTable<SizeBytes> m_table;
 };
 
 } // namespace nodel::htable
