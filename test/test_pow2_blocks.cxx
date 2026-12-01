@@ -1,0 +1,457 @@
+/// @file
+/// @b License: @n Apache License v2.0
+/// @copyright Robert Dunnagan
+#include <gtest/gtest.h>
+#include <nodel/htable/Pow2BlockFile.hxx>
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace nodel::htable;
+
+class Pow2BlockFileTest : public ::testing::Test
+{
+  protected:
+    void SetUp() override {
+        auto info = ::testing::UnitTest::GetInstance()->current_test_info();
+        path = std::filesystem::temp_directory_path() / (std::string{"nodel_test_pow2_blocks_"} + info->name());
+        std::filesystem::remove(path);
+    }
+
+    void TearDown() override { std::filesystem::remove(path); }
+
+    /// Returns the free list for 2^exponent byte blocks, from head to tail.
+    static std::vector<FilePtr> free_list(const Pow2BlockFile& f, unsigned exponent) {
+        std::vector<FilePtr> list;
+        for (auto b = f.free_head(exponent); !b.is_null(); b = f.next_free(b)) {
+            EXPECT_EQ(b.exponent, exponent);
+            list.push_back(b.ptr);
+        }
+        return list;
+    }
+
+    /// Total bytes in blocks of every size.
+    static uint64_t block_bytes(const Pow2BlockFile& f) {
+        uint64_t total = 0;
+        for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e)
+            total += f.block_count(e) << e;
+        return total;
+    }
+
+    std::filesystem::path path;
+};
+
+TEST_F(Pow2BlockFileTest, Create) {
+    Pow2BlockFile f{path};
+    EXPECT_TRUE(f.is_open());
+    EXPECT_EQ(f.file_size(), Pow2BlockFile::header_size);
+    for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e) {
+        EXPECT_EQ(f.block_count(e), 0u);
+        EXPECT_TRUE(f.free_head(e).is_null());
+        EXPECT_TRUE(f.free_tail(e).is_null());
+    }
+    EXPECT_TRUE(f.root().is_null());
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, ExponentFor) {
+    EXPECT_EQ(Pow2BlockFile::exponent_for(0), 4u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(1), 4u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(16), 4u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(17), 5u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(4096), 12u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(4097), 13u);
+    EXPECT_EQ(Pow2BlockFile::exponent_for(uint64_t{1} << 63), 63u);
+    EXPECT_THROW(Pow2BlockFile::exponent_for((uint64_t{1} << 63) + 1), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, InvalidExponent) {
+    Pow2BlockFile f{path};
+    EXPECT_THROW(f.block_count(3), BlockFileError);
+    EXPECT_THROW(f.block_count(64), BlockFileError);
+    EXPECT_THROW(f.free_head(0), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, AllocateReturnsSize) {
+    Pow2BlockFile f{path};
+    auto b = f.allocate(100);
+    EXPECT_TRUE(b);
+    EXPECT_TRUE(b.belongs_to(f));
+    EXPECT_EQ(b.exponent(), 7u);
+    EXPECT_EQ(b.size(), 128u);
+    EXPECT_EQ(b.ptr() % 128, 0u);
+    EXPECT_GE(b.ptr(), Pow2BlockFile::header_size);
+    EXPECT_LE(b.ptr() + 128, f.file_size());
+    EXPECT_EQ(b.data(), f.data(b.get()));
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, AlignmentGapIsCarved) {
+    Pow2BlockFile f{path};
+    // The header is 1520 bytes, so a 2 KiB block starts at 2048, and the gap
+    // becomes a 16-byte block at 1520 and a 512-byte block at 1536.
+    auto b = f.allocate(2048);
+    EXPECT_EQ(b.ptr(), 2048u);
+    EXPECT_EQ(free_list(f, 4), std::vector<FilePtr>{1520});
+    EXPECT_EQ(free_list(f, 9), std::vector<FilePtr>{1536});
+    EXPECT_EQ(block_bytes(f), f.file_size() - Pow2BlockFile::header_size);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, MixedSizesDistinctAligned) {
+    Pow2BlockFile f{path};
+    std::mt19937_64 rng{42};
+    std::map<FilePtr, Pow2Block> live;
+    for (int i = 0; i < 5000; ++i) {
+        uint64_t size = uint64_t{1} << (rng() % 14);
+        size += rng() % size;
+        auto b = f.allocate(size);
+        ASSERT_GE(b.size(), size);
+        ASSERT_LT(b.size() / 2, std::max<uint64_t>(size, 16));
+        ASSERT_EQ(b.ptr() % b.size(), 0u);
+        ASSERT_LE(b.ptr() + b.size(), f.file_size());
+        ASSERT_EQ(reinterpret_cast<uintptr_t>(b.data()) % 16, 0u);
+
+        // no overlap with neighbours
+        auto next = live.lower_bound(b.ptr());
+        if (next != live.end()) ASSERT_LE(b.ptr() + b.size(), next->first);
+        if (next != live.begin()) {
+            auto prev = std::prev(next);
+            ASSERT_LE(prev->first + prev->second.size(), b.ptr());
+        }
+        live[b.ptr()] = std::move(b);
+
+        if (rng() % 3 == 0) {
+            auto it = live.begin();
+            std::advance(it, rng() % live.size());
+            live.erase(it);  // deallocates
+        }
+    }
+    EXPECT_EQ(block_bytes(f), f.file_size() - Pow2BlockFile::header_size);
+    EXPECT_NO_THROW(f.validate());
+    live.clear();
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, Growth) {
+    Pow2BlockFile f{path};
+    std::vector<Pow2Block> blocks;
+    blocks.push_back(f.allocate(4096));
+    EXPECT_EQ(f.block_count(12), 16u);  // min_grow_size / 4096
+    EXPECT_EQ(free_list(f, 12).size(), 15u);
+    for (int i = 0; i < 15; ++i) blocks.push_back(f.allocate(4096));
+    EXPECT_TRUE(f.free_head(12).is_null());
+    EXPECT_TRUE(f.free_tail(12).is_null());
+    blocks.push_back(f.allocate(4096));
+    EXPECT_EQ(f.block_count(12), 32u);  // grows by the space in 4 KiB blocks
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, SizesGrowIndependently) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(16);
+    EXPECT_EQ(f.block_count(4), 4096u);  // min_grow_size / 16; the header end is 16-byte aligned
+    auto b = f.allocate(1 << 20);
+    EXPECT_EQ(f.block_count(20), 1u);
+    EXPECT_EQ(f.block_count(4), 4096u + 1u);  // the 1 MiB alignment gap starts with a 16-byte block
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, FreedBlocksGoToTail) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(4096);
+    auto b = f.allocate(4096);
+    auto c = f.allocate(4096);
+    auto rest = free_list(f, 12);
+    ASSERT_EQ(rest.size(), 13u);
+    auto expected = rest;
+    expected.insert(expected.end(), {a.ptr(), c.ptr(), b.ptr()});
+
+    a.reset();
+    EXPECT_FALSE(a);
+    EXPECT_EQ(f.free_tail(12).ptr, expected[13]);
+    c.reset();
+    b.reset();
+    EXPECT_EQ(f.free_tail(12).ptr, expected[15]);
+    EXPECT_NO_THROW(f.validate());
+    EXPECT_EQ(free_list(f, 12), expected);
+
+    std::vector<Pow2Block> drained;
+    std::vector<FilePtr> ptrs;
+    for (size_t i = 0; i < expected.size(); ++i) {
+        drained.push_back(f.allocate(4096));
+        ptrs.push_back(drained.back().ptr());
+    }
+    EXPECT_EQ(ptrs, expected);
+    EXPECT_TRUE(f.free_head(12).is_null());
+}
+
+TEST_F(Pow2BlockFileTest, DestructorDeallocates) {
+    Pow2BlockFile f{path};
+    Pow2Addr addr;
+    {
+        auto a = f.allocate(64);
+        addr = a.get();
+    }
+    EXPECT_EQ(f.free_tail(6), addr);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DiscardedAllocationIsFreed) {
+    Pow2BlockFile f{path};
+    (void)f.allocate(64);
+    auto tail = f.free_tail(6);
+    auto b = f.allocate(64);
+    EXPECT_NE(b.get(), tail);  // the freed block went to the tail, not the head
+    EXPECT_EQ(free_list(f, 6).size(), f.block_count(6) - 1);
+}
+
+TEST_F(Pow2BlockFileTest, MoveTransfersOwnership) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(64);
+    auto addr = a.get();
+
+    Pow2Block b{std::move(a)};
+    EXPECT_FALSE(a);
+    EXPECT_EQ(b.get(), addr);
+    a.reset();  // null, no effect
+    EXPECT_NE(f.free_tail(6), addr);
+
+    auto c = f.allocate(64);
+    auto c_addr = c.get();
+    c = std::move(b);  // frees c's old block
+    EXPECT_EQ(f.free_tail(6), c_addr);
+    EXPECT_EQ(c.get(), addr);
+    EXPECT_FALSE(b);
+
+    auto& alias = c;
+    c = std::move(alias);  // self move keeps the block
+    EXPECT_EQ(c.get(), addr);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, ReleaseAndAdopt) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(64);
+    auto addr = a.release();
+    EXPECT_FALSE(a);
+    a.reset();
+    EXPECT_NE(f.free_tail(6), addr);  // released, so not freed
+
+    Pow2Block adopted{f, addr};
+    adopted.reset();
+    EXPECT_EQ(f.free_tail(6), addr);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, Persistence) {
+    std::vector<Pow2Addr> blocks;
+    std::vector<std::vector<FilePtr>> lists;
+    Pow2Addr root;
+    uint64_t fsize;
+    {
+        Pow2BlockFile f{path};
+        for (int i = 0; i < 100; ++i) {
+            auto b = f.allocate(16 << (i % 8));
+            std::memset(b.data(), i, b.size());
+            blocks.push_back(b.release());
+        }
+        for (int i = 0; i < 100; i += 3) Pow2Block{f, blocks[i]}.reset();
+        root = blocks[1];
+        f.set_root(root);
+        for (unsigned e = 4; e <= 63; ++e) lists.push_back(free_list(f, e));
+        fsize = f.file_size();
+        f.sync();
+    }
+    Pow2BlockFile f{path};
+    EXPECT_NO_THROW(f.validate());
+    EXPECT_EQ(f.file_size(), fsize);
+    EXPECT_EQ(f.root(), root);
+    for (unsigned e = 4; e <= 63; ++e) EXPECT_EQ(free_list(f, e), lists[e - 4]);
+    for (int i = 1; i < 100; ++i) {
+        if (i % 3 == 0) continue;
+        auto p = static_cast<const unsigned char*>(f.data(blocks[i]));
+        for (uint64_t j = 0; j < blocks[i].size(); ++j) ASSERT_EQ(p[j], (unsigned char)i) << "block " << i;
+    }
+}
+
+TEST_F(Pow2BlockFileTest, NotABlockFile) {
+    { std::ofstream os{path, std::ios::binary}; os << std::string(2000, 'x'); }
+    Pow2BlockFile f;
+    EXPECT_THROW(f.open(path), BlockFileError);
+    EXPECT_FALSE(f.is_open());
+}
+
+TEST_F(Pow2BlockFileTest, OpenDetectsTruncation) {
+    {
+        Pow2BlockFile f{path};
+        f.allocate(4096).release();
+    }
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 4096);
+    Pow2BlockFile f;
+    EXPECT_THROW(f.open(path), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, InvalidPointers) {
+    Pow2BlockFile f{path};
+    auto b = f.allocate(64);
+    for (Pow2Addr addr : {Pow2Addr{b.ptr() + 16, 6}, Pow2Addr{b.ptr(), 3}, Pow2Addr{b.ptr(), 64},
+                          Pow2Addr{f.file_size(), 6}})
+        EXPECT_THROW((Pow2Block{f, addr}), BlockFileError) << addr.ptr << " " << int(addr.exponent);
+    EXPECT_EQ(f.live_blocks(), 1u);
+    EXPECT_FALSE((Pow2Block{f, {null_fptr, 6}}));  // null, no effect
+    EXPECT_THROW(f.data({b.ptr() + 1, 6}), BlockFileError);
+    EXPECT_THROW(Pow2Block{}.data(), BlockFileError);
+    EXPECT_THROW(f.set_root({1, 4}), BlockFileError);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DoubleFreeOfHeadOrTail) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(256);
+    auto addr = a.get();
+    a.reset();
+    EXPECT_THROW((Pow2Block{f, addr}.reset()), BlockFileError);             // tail
+    EXPECT_THROW((Pow2Block{f, f.free_head(8)}.reset()), BlockFileError);   // head
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DeallocateRoot) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(32);
+    f.set_root(a.get());
+    EXPECT_EQ(f.root(), a.get());
+    a.reset();
+    EXPECT_TRUE(f.root().is_null());
+    EXPECT_EQ(f.root().exponent, 0u);
+}
+
+TEST_F(Pow2BlockFileTest, ValidateDetectsCycle) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(4096);
+    auto head = f.free_head(12);
+    ASSERT_NE(head, f.free_tail(12));
+    FilePtr self = head.ptr;
+    std::memcpy(f.data(head), &self, sizeof(self));
+    EXPECT_THROW(f.validate(), BlockFileError);
+    a.release();
+}
+
+TEST_F(Pow2BlockFileTest, OpenDetectsBadTail) {
+    {
+        Pow2BlockFile f{path};
+        f.allocate(4096).release();
+        auto tail = f.free_tail(12);
+        FilePtr next = f.free_head(12).ptr;
+        std::memcpy(f.data(tail), &next, sizeof(next));
+    }
+    Pow2BlockFile f;
+    EXPECT_THROW(f.open(path), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, LiveBlockCount) {
+    Pow2BlockFile f{path};
+    EXPECT_EQ(f.live_blocks(), 0u);
+    auto a = f.allocate(64);
+    auto b = f.allocate(64);
+    EXPECT_EQ(f.live_blocks(), 2u);
+
+    Pow2Block c{std::move(a)};  // moving keeps the count
+    EXPECT_EQ(f.live_blocks(), 2u);
+    c.swap(a);
+    EXPECT_EQ(f.live_blocks(), 2u);
+    a = std::move(b);           // frees a's old block
+    EXPECT_EQ(f.live_blocks(), 1u);
+
+    auto addr = a.release();
+    EXPECT_EQ(f.live_blocks(), 0u);
+    Pow2Block d{f, addr};
+    EXPECT_EQ(f.live_blocks(), 1u);
+    d.reset();
+    EXPECT_EQ(f.live_blocks(), 0u);
+
+    auto e = f.allocate(4096);
+    auto e_addr = e.get();
+    a = Pow2Block{f, e_addr};   // owned twice: the second free is refused
+    EXPECT_EQ(f.live_blocks(), 2u);
+    e.reset();
+    EXPECT_THROW(a.reset(), BlockFileError);
+    EXPECT_EQ(f.live_blocks(), 0u);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, CloseDetachesLiveBlocks) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(64);
+    auto b = f.allocate(64);
+    auto addr = a.get();
+    f.close();
+    EXPECT_FALSE(f.is_open());
+    EXPECT_EQ(f.live_blocks(), 0u);
+    EXPECT_TRUE(a.is_detached());
+    EXPECT_FALSE(a.belongs_to(f));
+    EXPECT_EQ(a.get(), addr);
+    EXPECT_THROW(a.data(), BlockFileError);
+    EXPECT_THROW(a.reset(), BlockFileError);
+    EXPECT_FALSE(a);
+    EXPECT_FALSE(a.is_detached());
+
+    // Reopening gives a new state; the detached handle b is unaffected, and
+    // its block stays allocated.
+    f.open(path);
+    EXPECT_FALSE(b.belongs_to(f));
+    EXPECT_TRUE(b.is_detached());
+    EXPECT_EQ(f.live_blocks(), 0u);
+    for (auto e = f.free_head(6); !e.is_null(); e = f.next_free(e)) {
+        EXPECT_NE(e.ptr, addr.ptr);
+        EXPECT_NE(e.ptr, b.ptr());
+    }
+    b = Pow2Block{};  // destroying a detached handle is harmless
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, HandleOutlivesFile) {
+    Pow2Block b;
+    {
+        Pow2BlockFile f{path};
+        b = f.allocate(64);
+    }
+    EXPECT_TRUE(b.is_detached());
+    EXPECT_THROW(b.data(), BlockFileError);
+    // b's destructor releases the last reference to the state
+}
+
+TEST_F(Pow2BlockFileTest, MoveFileWithLiveBlocks) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(64);
+    auto addr = a.get();
+    Pow2BlockFile g{std::move(f)};
+    EXPECT_FALSE(f.is_open());
+    EXPECT_TRUE(a.belongs_to(g));
+    EXPECT_EQ(g.live_blocks(), 1u);
+    EXPECT_EQ(a.data(), g.data(addr));
+
+    Pow2BlockFile h;
+    h = std::move(g);
+    EXPECT_TRUE(a.belongs_to(h));
+    a.reset();
+    EXPECT_EQ(h.free_tail(6), addr);
+    EXPECT_EQ(h.live_blocks(), 0u);
+    EXPECT_NO_THROW(h.validate());
+}
+
+TEST_F(Pow2BlockFileTest, MoveFile) {
+    Pow2BlockFile f{path};
+    auto addr = f.allocate(64).release();
+    Pow2BlockFile g{std::move(f)};
+    EXPECT_FALSE(f.is_open());
+    EXPECT_TRUE(g.is_open());
+    Pow2Block{g, addr}.reset();
+    EXPECT_EQ(g.free_tail(6), addr);
+    EXPECT_NO_THROW(g.validate());
+}

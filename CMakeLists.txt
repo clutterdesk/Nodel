@@ -173,6 +173,7 @@ file(GLOB NODEL_TEST_SRC
     test/test_codec.cxx
     test/test_csv.cxx
     test/test_filesystem.cxx
+    test/test_fixed_blocks.cxx
     test/test_hashtable.cxx
     test/test_htable_db.cxx
     test/test_intern.cxx
@@ -180,6 +181,8 @@ file(GLOB NODEL_TEST_SRC
     test/test_key.cxx
     test/test_lcs.cxx
     test/test_object.cxx
+    test/test_pow2_blocks.cxx
+    test/test_pow2_hashtable.cxx
     test/test_query.cxx
     test/test_ref.cxx
     test/test_uri.cxx

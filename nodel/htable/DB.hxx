@@ -4,7 +4,7 @@
 
 #include <nodel/core/Object.hxx>
 #include <nodel/filesystem/Directory.hxx>
-#include <nodel/htable/hashtable.hxx>
+#include <nodel/htable/pow2/HashMap.hxx>
 
 #include <filesystem>
 #include <memory>
@@ -14,35 +14,34 @@
 namespace nodel::htable {
 
 /// The typed view of the hash table used by @ref DB.
-template <size_t SizeBytes = 8>
-using BasicObjectMap = HashMap<Key, Object, BlockFile<SizeBytes>>;
+using ObjectMap = pow2::HashMap<Key, Object>;
 
-using ObjectMap = BasicObjectMap<>;
+/// The number of hash entries of a new DB file, unless configured.
+constexpr uint64_t default_entry_count = 1024;
 
 /////////////////////////////////////////////////////////////////////////////
-/// Shares one open BlockFile per path among the @ref DB instances that use it.
-/// - Two BlockFiles mapping the same file would each cache the file size and
+/// Shares one open Pow2BlockFile per path among the @ref DB instances that
+/// use it.
+/// - Two Pow2BlockFiles mapping the same file would each cache the file size and
 ///   mapping, and growth through one would corrupt the other, so every DB on
-///   a path must use the same BlockFile.
+///   a path must use the same Pow2BlockFile.
 /// - A file that does not exist, or is empty, is created holding an empty
 ///   hash table, atomically.  An existing file with no root block is given an
 ///   empty hash table as its root, in place.
+/// - The number of hash entries of a created table is fixed when it is
+///   created.  An existing table keeps its own.
 /// - The class is not synchronized.
-/// @tparam SizeBytes The block size width of the files (see @ref BlockFile).
-///   Each width has its own instance, and a file can only be opened with
-///   the width it was created with.
 /////////////////////////////////////////////////////////////////////////////
-template <size_t SizeBytes = 8>
 class FileManager
 {
   public:
-    using File = BlockFile<SizeBytes>;
-    using Map  = BasicObjectMap<SizeBytes>;
+    using File = Pow2BlockFile;
+    using Map  = ObjectMap;
 
     struct Entry
     {
-        explicit Entry(const std::filesystem::path& path)
-          : path{create(path)}, file{path}, map{file, root_of(file)} {}
+        Entry(const std::filesystem::path& path, uint64_t entry_count)
+          : path{create(path, entry_count)}, file{path}, map{file, root_of(file, entry_count)}, entry_count{entry_count} {}
 
         /// Modifies the file atomically, using a swap file.
         /// - The file is copied to the swap file, which is cloned rather than
@@ -66,9 +65,10 @@ class FileManager
         void update(Func&& func, bool sync);
 
         std::filesystem::path path;
-        File   file;
-        Map    map;
-        size_t ref_count = 1;
+        File     file;
+        Map      map;
+        uint64_t entry_count;  ///< Hash entries of a table created in place.
+        size_t   ref_count = 1;
 
       private:
         static std::filesystem::path swap_path_of(const std::filesystem::path& path) {
@@ -77,22 +77,22 @@ class FileManager
             return swap;
         }
 
-        /// Creates the file at @p path holding an empty hash table, if it
-        /// does not exist or is empty.
+        /// Creates the file at @p path holding an empty hash table with
+        /// @p entry_count hash entries, if it does not exist or is empty.
         /// @return @p path.
-        static const std::filesystem::path& create(const std::filesystem::path& path);
+        static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t entry_count);
 
-        /// Returns the root block of @p file, creating an empty table if
-        /// the file has none.
-        static FilePtr root_of(File& file) {
-            if (file.root() == null_fptr)
-                file.set_root(Map::create(file));
+        /// Returns the root block of @p file, creating an empty table with
+        /// @p entry_count hash entries if the file has none.
+        static Pow2Addr root_of(File& file, uint64_t entry_count) {
+            if (file.root().is_null())
+                file.set_root(Map::create(file, entry_count));
             return file.root();
         }
 
         void reopen() {
             file.open(path);
-            map = Map{file, root_of(file)};
+            map = Map{file, root_of(file, entry_count)};
         }
     };
 
@@ -102,9 +102,10 @@ class FileManager
     }
 
     /// Opens, or creates, the file at @p path, and returns its shared entry.
-    /// @throw BlockFileError if the file is not a valid hash table file, or
-    ///   has a different block size width.
-    Entry* open(const std::filesystem::path& path);
+    /// - A new table has @p entry_count hash entries.  This is ignored if
+    ///   the file is already open, or holds a table.
+    /// @throw BlockFileError if the file is not a valid hash table file.
+    Entry* open(const std::filesystem::path& path, uint64_t entry_count = default_entry_count);
 
     /// Releases an entry returned by @ref open, closing the file when it is
     /// no longer used.
@@ -118,8 +119,8 @@ class FileManager
     std::unordered_map<std::string, std::unique_ptr<Entry>> m_entries;
 };
 
-template <size_t SizeBytes>
-const std::filesystem::path& FileManager<SizeBytes>::Entry::create(const std::filesystem::path& path) {
+inline
+const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t entry_count) {
     std::error_code ec;
     if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0)
         return path;
@@ -131,7 +132,7 @@ const std::filesystem::path& FileManager<SizeBytes>::Entry::create(const std::fi
     try {
         {
             File file{swap};
-            file.set_root(Map::create(file));
+            file.set_root(Map::create(file, entry_count));
             file.sync();
         }
         std::filesystem::rename(swap, path);
@@ -143,9 +144,8 @@ const std::filesystem::path& FileManager<SizeBytes>::Entry::create(const std::fi
     return path;
 }
 
-template <size_t SizeBytes>
 template <class Func>
-void FileManager<SizeBytes>::Entry::update(Func&& func, bool sync) {
+void FileManager::Entry::update(Func&& func, bool sync) {
     auto swap = swap_path_of(path);
     std::error_code ec;
     std::filesystem::remove(swap, ec);
@@ -155,7 +155,7 @@ void FileManager<SizeBytes>::Entry::update(Func&& func, bool sync) {
         clone_file(path, swap);
         {
             File swap_file{swap};
-            if (swap_file.root() == null_fptr)
+            if (swap_file.root().is_null())
                 throw BlockFileError("hash table file has no root (" + path.string() + ")");
             Map swap_map{swap_file, swap_file.root()};
             func(swap_map);
@@ -172,21 +172,21 @@ void FileManager<SizeBytes>::Entry::update(Func&& func, bool sync) {
     if (sync) sync_directory(path.parent_path());
 }
 
-template <size_t SizeBytes>
-typename FileManager<SizeBytes>::Entry* FileManager<SizeBytes>::open(const std::filesystem::path& path) {
+inline
+FileManager::Entry* FileManager::open(const std::filesystem::path& path, uint64_t entry_count) {
     auto key = key_of(path);
     if (auto it = m_entries.find(key); it != m_entries.end()) {
         ++it->second->ref_count;
         return it->second.get();
     }
-    auto p_entry = std::make_unique<Entry>(path);
+    auto p_entry = std::make_unique<Entry>(path, entry_count);
     auto p_raw = p_entry.get();
     m_entries.emplace(std::move(key), std::move(p_entry));
     return p_raw;
 }
 
-template <size_t SizeBytes>
-void FileManager<SizeBytes>::close(Entry* p_entry) {
+inline
+void FileManager::close(Entry* p_entry) {
     if (--p_entry->ref_count > 0)
         return;
     for (auto it = m_entries.begin(); it != m_entries.end(); ++it) {
@@ -212,22 +212,19 @@ void FileManager<SizeBytes>::close(Entry* p_entry) {
 /// - A save is atomic across a process crash.  It is atomic across an
 ///   operating system crash or power loss only if it is durable, which is
 ///   requested with @ref set_sync, or the @c sync option of Object::save.
-/// - Iteration is in hash bucket order, not key order, and iteration over a
+/// - Iteration is in hash entry order, not key order, and iteration over a
 ///   Slice scans the whole table.
 /// - Keys use the canonical Key encoding (see codec.hxx), so keys that
 ///   compare equal are the same key: true, 1 and 1.0 are one key, and a bool
 ///   key is read back as an Int.
-/// @tparam SizeBytes The block size width of the file: 2, 4 or 8 (see
-///   @ref BlockFile and @ref HashTable for the limits of the narrower
-///   widths).  Opening a file created with a different width reports a
-///   read error.
+/// - A new file is created with a fixed number of hash entries, set with
+///   @ref set_entry_count.  An existing file keeps its own.
 /////////////////////////////////////////////////////////////////////////////
-template <size_t SizeBytes = 8>
 class DB : public nodel::DataSource
 {
   public:
-    using Manager = FileManager<SizeBytes>;
-    using Map     = BasicObjectMap<SizeBytes>;
+    using Manager = FileManager;
+    using Map     = ObjectMap;
 
     DB(const std::filesystem::path& path, Origin origin);
     DB(DataSource::Origin origin) : DB({}, origin) {}
@@ -245,9 +242,14 @@ class DB : public nodel::DataSource
     ///   @c sync=true to Object::save.
     void set_sync(bool sync) { m_sync = sync; }
 
+    /// The number of hash entries of the table, if the file is created by
+    /// this DB.  It must be set before the file is opened.
+    void set_entry_count(uint64_t entry_count) { m_entry_count = entry_count; }
+
     DataSource* new_instance(const Object& target, Origin origin) const override {
         auto p_ds = new DB(std::filesystem::path{}, origin);
         p_ds->m_sync = m_sync;
+        p_ds->m_entry_count = m_entry_count;
         return p_ds;
     }
 
@@ -276,8 +278,8 @@ class DB : public nodel::DataSource
 
       private:
         DB* mp_ds;
-        typename Map::Iterator m_it;
-        typename Map::Iterator m_end;
+        Map::Iterator m_it;
+        Map::Iterator m_end;
         Slice m_slice;
     };
 
@@ -322,22 +324,23 @@ class DB : public nodel::DataSource
 
   private:
     std::filesystem::path m_path;
-    typename Manager::Entry* mp_entry = nullptr;
+    Manager::Entry* mp_entry = nullptr;
     ItemList m_updates;
     bool m_update_all = false;
     bool m_sync = false;
+    uint64_t m_entry_count = default_entry_count;
 };
 
 
-template <size_t SizeBytes>
-DB<SizeBytes>::DB(const std::filesystem::path& path, Origin origin)
+inline
+DB::DB(const std::filesystem::path& path, Origin origin)
   : nodel::DataSource(Kind::SPARSE, Object::OMAP, origin)
   , m_path{path} {
     if (!path.empty()) open(nil);
 }
 
-template <size_t SizeBytes>
-DB<SizeBytes>::~DB() {
+inline
+DB::~DB() {
     if (mp_entry != nullptr) {
         Manager::get_instance().close(mp_entry);
         mp_entry = nullptr;
@@ -347,8 +350,8 @@ DB<SizeBytes>::~DB() {
 /// Opens the file, if it is not already open.
 /// @return False if the file could not be opened, and the error was reported
 /// without throwing.
-template <size_t SizeBytes>
-bool DB<SizeBytes>::open(const Object& target) {
+inline
+bool DB::open(const Object& target) {
     if (mp_entry != nullptr) return true;
     auto path = m_path.empty()? nodel::filesystem::path(target): m_path;
     if (path.empty()) {
@@ -356,7 +359,7 @@ bool DB<SizeBytes>::open(const Object& target) {
         return false;
     }
     try {
-        mp_entry = Manager::get_instance().open(path);
+        mp_entry = Manager::get_instance().open(path, m_entry_count);
     } catch (const std::exception& e) {
         report_read_error(e.what());
         return false;
@@ -364,16 +367,16 @@ bool DB<SizeBytes>::open(const Object& target) {
     return true;
 }
 
-template <size_t SizeBytes>
-DB<SizeBytes>::Cursor::Cursor(DB* p_ds, const Slice& slice) : mp_ds{p_ds}, m_slice{slice} {
+inline
+DB::Cursor::Cursor(DB* p_ds, const Slice& slice) : mp_ds{p_ds}, m_slice{slice} {
     if (mp_ds->open(nil)) {
         m_it = mp_ds->map().begin();
         m_end = mp_ds->map().end();
     }
 }
 
-template <size_t SizeBytes>
-bool DB<SizeBytes>::Cursor::advance(bool first) {
+inline
+bool DB::Cursor::advance(bool first) {
     try {
         if (!first && m_it != m_end) ++m_it;
         for (; m_it != m_end; ++m_it) {
@@ -390,23 +393,23 @@ bool DB<SizeBytes>::Cursor::advance(bool first) {
     return false;
 }
 
-template <size_t SizeBytes>
-std::unique_ptr<nodel::DataSource::KeyIterator> DB<SizeBytes>::key_iter(const Slice& slice) {
+inline
+std::unique_ptr<nodel::DataSource::KeyIterator> DB::key_iter(const Slice& slice) {
     return std::make_unique<KeyIterator>(this, slice);
 }
 
-template <size_t SizeBytes>
-std::unique_ptr<nodel::DataSource::ValueIterator> DB<SizeBytes>::value_iter(const Slice& slice) {
+inline
+std::unique_ptr<nodel::DataSource::ValueIterator> DB::value_iter(const Slice& slice) {
     return std::make_unique<ValueIterator>(this, slice);
 }
 
-template <size_t SizeBytes>
-std::unique_ptr<nodel::DataSource::ItemIterator> DB<SizeBytes>::item_iter(const Slice& slice) {
+inline
+std::unique_ptr<nodel::DataSource::ItemIterator> DB::item_iter(const Slice& slice) {
     return std::make_unique<ItemIterator>(this, slice);
 }
 
-template <size_t SizeBytes>
-void DB<SizeBytes>::configure(const Object& uri) {
+inline
+void DB::configure(const Object& uri) {
     DataSource::configure(uri);
 
     auto path = uri.get("path"_key);
@@ -415,8 +418,8 @@ void DB<SizeBytes>::configure(const Object& uri) {
     m_path = path.to_str();
 }
 
-template <size_t SizeBytes>
-void DB<SizeBytes>::read(const Object& target) {
+inline
+void DB::read(const Object& target) {
     if (!open(target)) return;
     try {
         for (auto [key, value] : map())
@@ -426,13 +429,13 @@ void DB<SizeBytes>::read(const Object& target) {
     }
 }
 
-template <size_t SizeBytes>
-void DB<SizeBytes>::write(const Object& target, const Object& data, const Object& options) {
+inline
+void DB::write(const Object& target, const Object& data, const Object& options) {
     m_update_all = true;
 }
 
-template <size_t SizeBytes>
-Object DB<SizeBytes>::read_key(const Object& target, const Key& key) {
+inline
+Object DB::read_key(const Object& target, const Key& key) {
     if (!open(target)) return nil;
     try {
         if (auto value = map().get(key))
@@ -443,13 +446,13 @@ Object DB<SizeBytes>::read_key(const Object& target, const Key& key) {
     return nil;
 }
 
-template <size_t SizeBytes>
-void DB<SizeBytes>::write_key(const Object& target, const Key& key, const Object& value) {
+inline
+void DB::write_key(const Object& target, const Key& key, const Object& value) {
     m_updates.push_back(std::make_pair(key, value));
 }
 
-template <size_t SizeBytes>
-void DB<SizeBytes>::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
+inline
+void DB::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
     if (!open(target)) return;
 
     bool update_all = m_update_all;

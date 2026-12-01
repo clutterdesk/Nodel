@@ -7,11 +7,8 @@
 #include <nodel/support/logging.hxx>
 
 #include <filesystem>
-#include <fstream>
-#include <optional>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 namespace nodel::htable {
 
@@ -25,112 +22,76 @@ struct Options
     bool sync = false;          ///< Make each save durable (see DB::set_sync).
     std::string ext = ".htbl";
 
-    /// The block size width of new files: 2, 4 or 8 bytes (see BlockFile).
-    /// Narrower widths save space per block, but limit the size of a key /
-    /// value pair and of the table (see HashTable).  Existing files are
-    /// opened with the width they were created with.
-    size_t size_bytes = 8;
+    /// The number of hash entries of new files (see pow2::HashTable).
+    /// Existing files keep the number they were created with.
+    uint64_t entry_count = default_entry_count;
 };
 
 namespace detail {
 
-/// Calls @p func with a value of type std::integral_constant<size_t, N>,
-/// where N is @p size_bytes, and returns its result.
-/// @throw std::invalid_argument if @p size_bytes is not 2, 4 or 8.
-template <class Func>
-auto with_size_bytes(size_t size_bytes, Func&& func) {
-    switch (size_bytes) {
-        case 2: return func(std::integral_constant<size_t, 2>{});
-        case 4: return func(std::integral_constant<size_t, 4>{});
-        case 8: return func(std::integral_constant<size_t, 8>{});
-        default:
-            throw std::invalid_argument("hash table size_bytes must be 2, 4 or 8, not " + std::to_string(size_bytes));
-    }
+/// @throw std::invalid_argument if @p entry_count is zero.
+inline
+void check_entry_count(uint64_t entry_count) {
+    if (entry_count == 0)
+        throw std::invalid_argument("hash table entry_count must be positive");
 }
 
-/// Returns a new DB<size_bytes>.
+/// Returns a new DB configured with @p options and @p entry_count.
 inline
-DataSource* new_db(size_t size_bytes, DataSource::Origin origin, const Options& options) {
-    return with_size_bytes(size_bytes, [&] (auto n) -> DataSource* {
-        auto p_ds = new htable::DB<decltype(n)::value>(origin);
-        p_ds->set_options(options.base);
-        p_ds->set_sync(options.sync);
-        return p_ds;
-    });
+DataSource* new_db(uint64_t entry_count, DataSource::Origin origin, const Options& options) {
+    auto p_ds = new htable::DB(origin);
+    p_ds->set_options(options.base);
+    p_ds->set_sync(options.sync);
+    p_ds->set_entry_count(entry_count);
+    return p_ds;
 }
 
 } // namespace detail
 
 /////////////////////////////////////////////////////////////////////////////
-/// Returns the block size width recorded in the header of the hash table
-/// file at @p path, or nothing if the file does not exist, is empty, is not
-/// a block file, or records a width other than 2, 4 or 8.
-/// - In the last two cases, the DB that opens the file reports the error.
+/// Returns the number of hash entries for a new hash table bound with
+/// @p uri: the @c entry_count query parameter, as in
+/// @c htable://?path=data.htbl&entry_count=4096, or @p default_entry_count.
+/// - An existing file keeps its own number of entries.
+/// @throw std::invalid_argument if the query parameter is not a positive
+///   integer.
 /////////////////////////////////////////////////////////////////////////////
 inline
-std::optional<size_t> size_bytes_of(const std::filesystem::path& path) {
-    std::ifstream in{path, std::ios::binary};
-    FileHeader hdr{};
-    if (!in.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) || hdr.magic != FileHeader::magic_value)
-        return std::nullopt;
-    if (hdr.size_bytes != 2 && hdr.size_bytes != 4 && hdr.size_bytes != 8)
-        return std::nullopt;
-    return hdr.size_bytes;
-}
+uint64_t entry_count_of(const URI& uri, uint64_t default_entry_count) {
+    auto param = uri.get("query.entry_count"_path);
+    if (param == nil)
+        return default_entry_count;
 
-/////////////////////////////////////////////////////////////////////////////
-/// Returns the block size width for a hash table bound with @p uri, which is,
-/// in order of precedence:
-/// - The @c size_bytes query parameter, as in
-///   @c htable://?path=data.htbl&size_bytes=4.
-/// - The width of the existing file named by the URI.
-/// - @p default_size_bytes.
-/// @throw std::invalid_argument if the query parameter is not an integer.
-/////////////////////////////////////////////////////////////////////////////
-inline
-size_t size_bytes_of(const URI& uri, size_t default_size_bytes) {
-    if (auto param = uri.get("query.size_bytes"_path); param != nil) {
-        auto str = param.to_str();
-        size_t end = 0;
-        size_t value = 0;
-        try { value = std::stoul(str, &end); } catch (const std::exception&) { end = 0; }
-        if (end == 0 || end != str.size())
-            throw std::invalid_argument("hash table size_bytes must be an integer, not '" + str + "'");
-        return value;
-    }
-
-    auto path = uri.get("path"_key);
-    if (path == nil || path.size() == 0)
-        path = uri.get("query.path"_path);
-    if (path != nil && path.size() > 0)
-        if (auto size_bytes = size_bytes_of(std::filesystem::path{path.to_str()}))
-            return *size_bytes;
-
-    return default_size_bytes;
+    auto str = param.to_str();
+    size_t end = 0;
+    uint64_t value = 0;
+    try { value = std::stoull(str, &end); } catch (const std::exception&) { end = 0; }
+    if (end == 0 || end != str.size() || str[0] == '-' || value == 0)
+        throw std::invalid_argument("hash table entry_count must be a positive integer, not '" + str + "'");
+    return value;
 }
 
 /////////////////////////////////////////////////////////////////////////////
 /// Enable and configure the URI "htable" scheme.
 /// - Enable binding URI with the "htable" scheme using nodel::bind(const String& uri_spec, ...).
 /// - Create a file association for ".htbl" in the default registry.
-/// - The block size width of each DB is chosen when it is bound: see
-///   size_bytes_of(const URI&, size_t) for the scheme.  A file found through
-///   the association is opened with its own width, and a new one is created
-///   with @c options.size_bytes.
-/// @throw std::invalid_argument if @c options.size_bytes is not 2, 4 or 8.
+/// - The number of hash entries of a new file is the @c entry_count URI
+///   query parameter, if given, otherwise @c options.entry_count (see
+///   entry_count_of).
+/// @throw std::invalid_argument if @c options.entry_count is zero.
 /// @see nodel::bind(const String&, Object)
 /////////////////////////////////////////////////////////////////////////////
 inline
 void configure(Options options={}) {
-    detail::with_size_bytes(options.size_bytes, [] (auto) {});  // validate
+    detail::check_entry_count(options.entry_count);
 
     register_uri_scheme("htable", [options] (const URI& uri, DataSource::Origin origin) -> DataSource* {
-        return detail::new_db(size_bytes_of(uri, options.size_bytes), origin, options);
+        return detail::new_db(entry_count_of(uri, options.entry_count), origin, options);
     });
 
     filesystem::default_registry().associate(options.ext,
-        [options] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
-            return detail::new_db(size_bytes_of(path).value_or(options.size_bytes), origin, options);
+        [options] (const Object&, const std::filesystem::path&, DataSource::Origin origin) -> DataSource* {
+            return detail::new_db(options.entry_count, origin, options);
         });
 }
 
@@ -140,21 +101,22 @@ void configure(Options options={}) {
 /// extension is different from the default extension.
 /// @param fs_obj A filesystem object.
 /// @param ext The file extension, including the leading period.
-/// @param size_bytes The block size width of new files (see Options::size_bytes).
-///   Existing files are opened with their own width.
+/// @param entry_count The number of hash entries of new files.  Existing
+///   files keep their own.
 /// @note The extension is registered for the entire tree.
-/// @throw std::invalid_argument if @p size_bytes is not 2, 4 or 8.
+/// @throw std::invalid_argument if @p entry_count is zero.
 /////////////////////////////////////////////////////////////////////////////
 inline
-void register_file_extension(const Object& fs_obj, const std::string& ext = ".htbl", size_t size_bytes = 8) {
+void register_file_extension(const Object& fs_obj, const std::string& ext = ".htbl",
+                             uint64_t entry_count = default_entry_count) {
     Ref<filesystem::Registry> r_reg = filesystem::get_registry(fs_obj);
     if (!r_reg) {
         WARN("Argument must be a filesystem directory object.");
         return;
     }
-    detail::with_size_bytes(size_bytes, [] (auto) {});  // validate
-    r_reg->associate(ext, [size_bytes] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
-        return detail::new_db(size_bytes_of(path).value_or(size_bytes), origin, Options{});
+    detail::check_entry_count(entry_count);
+    r_reg->associate(ext, [entry_count] (const Object&, const std::filesystem::path&, DataSource::Origin origin) -> DataSource* {
+        return detail::new_db(entry_count, origin, Options{});
     });
 }
 

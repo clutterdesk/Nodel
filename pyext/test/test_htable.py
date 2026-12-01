@@ -62,76 +62,52 @@ class TestHTable(unittest.TestCase):
         wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
         self.assertEqual(wd['test.htbl']['tea'], 'FTGFOP')
 
-    def file_size_bytes(self):
-        """The block size width recorded in the file header."""
+    def file_entry_count(self):
+        """The number of hash entries of the table in the file."""
         with open(self.path, 'rb') as f:
-            header = f.read(28)
-        # FileHeader: magic, version, last_block, root, size_bytes, ...
-        magic, _, _, _, size_bytes = struct.unpack('=4sIQQI', header)
-        self.assertEqual(magic, b'HBLK')
-        return size_bytes
+            # Pow2FileHeader: magic[8], version, root_exponent, reserved[3], root
+            f.seek(64 + 8)
+            root, = struct.unpack('=Q', f.read(8))
+            # TableHeader: magic, version, entry_count, count
+            f.seek(root)
+            magic, _, entry_count = struct.unpack('=IIQ', f.read(16))
+        self.assertEqual(magic, 0x32504854)
+        return entry_count
 
-    def test_default_size_bytes(self):
+    def test_default_entry_count(self):
         db = nd.bind(self.uri('rw'))
         db['tea'] = 'FTGFOP'
         nd.save(db)
-        self.assertEqual(self.file_size_bytes(), 8)
+        self.assertEqual(self.file_entry_count(), 1024)
 
-    def test_size_bytes(self):
-        for n in (2, 4, 8):
-            with self.subTest(size_bytes=n):
-                if os.path.exists(self.path):
-                    os.remove(self.path)
-                db = nd.bind(self.uri('rw') + f'&size_bytes={n}')
-                db['tea'] = 'FTGFOP'
-                db['list'] = [1, 2, 3]
-                nd.save(db)
-                del db
-                self.assertEqual(self.file_size_bytes(), n)
-
-                # an existing file is bound with its own width
-                db = nd.bind(self.uri('r'))
-                self.assertEqual(db['tea'], 'FTGFOP')
-                self.assertEqual(list(db['list']), [1, 2, 3])
-
-    def test_size_bytes_mismatch(self):
-        db = nd.bind(self.uri('rw') + '&size_bytes=4')
-        db['tea'] = 'FTGFOP'
+    def test_entry_count(self):
+        db = nd.bind(self.uri('rw') + '&entry_count=3')
+        for i in range(20):
+            db[i] = str(i)
         nd.save(db)
         del db
+        self.assertEqual(self.file_entry_count(), 3)
 
-        db = nd.bind(self.uri('r') + '&size_bytes=8')
-        with self.assertRaises(Exception):
-            db['tea']
-
-    def test_invalid_size_bytes(self):
-        with self.assertRaises(RuntimeError):
-            nd.bind(self.uri('rw') + '&size_bytes=3')
-        with self.assertRaises(RuntimeError):
-            nd.bind(self.uri('rw') + '&size_bytes=four')
-
-    def test_size_bytes_2_limits_value_size(self):
-        db = nd.bind(self.uri('rw') + '&size_bytes=2')
+        # an existing file keeps its own number of entries
+        db = nd.bind(self.uri('rw') + '&entry_count=50')
+        self.assertEqual(set(nd.iter_keys(db)), set(range(20)))
         db['tea'] = 'FTGFOP'
         nd.save(db)
+        self.assertEqual(self.file_entry_count(), 3)
 
+    def test_invalid_entry_count(self):
+        for value in ('0', '-1', 'four'):
+            with self.subTest(entry_count=value):
+                with self.assertRaises(RuntimeError):
+                    nd.bind(self.uri('rw') + f'&entry_count={value}')
+
+    def test_large_value(self):
+        db = nd.bind(self.uri('rw'))
         db['big'] = 'x' * (1 << 20)
-        with self.assertRaises(Exception):
-            nd.save(db)
+        nd.save(db)
 
         db = nd.bind(self.uri('r'))
-        self.assertEqual(db['tea'], 'FTGFOP')
-        self.assertIsNone(db['big'])
-
-    def test_filesystem_detects_size_bytes(self):
-        db = nd.bind(self.uri('rw') + '&size_bytes=2')
-        db['tea'] = 'FTGFOP'
-        nd.save(db)
-        del db
-
-        wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
-        self.assertEqual(wd['test.htbl']['tea'], 'FTGFOP')
-
+        self.assertEqual(len(db['big']), 1 << 20)
 
 if __name__ == '__main__':
     unittest.main()
