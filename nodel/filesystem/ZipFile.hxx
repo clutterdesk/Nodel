@@ -5,10 +5,13 @@
 #include <nodel/core/Object.hxx>
 #include <nodel/filesystem/Directory.hxx>
 #include <nodel/support/Finally.hxx>
+#include <nodel/zip.hxx>
 
+#include <limits>
+#include <memory>
 #include <queue>
+#include <sstream>
 #include <system_error>
-#include <ZipLib/ZipFile.h>
 
 namespace nodel {
 namespace filesystem {
@@ -28,7 +31,7 @@ class ZipFile : public File
     void free_resources() override;
 
   private:
-    ZipArchive::Ptr mp_zip;
+    std::shared_ptr<zip::ZipFileReader> mp_reader;
 };
 
 
@@ -37,19 +40,23 @@ namespace impl {
 class ZipFileEntry : public File
 {
   public:
-    ZipFileEntry(const ZipArchiveEntry::Ptr& p_entry, Origin origin)
-    : File(Kind::COMPLETE, origin, Multilevel::NO), mp_entry{p_entry}
+    ZipFileEntry(const std::shared_ptr<zip::ZipFileReader>& p_reader, size_t index, Origin origin)
+    : File(Kind::COMPLETE, origin, Multilevel::NO), mp_reader{p_reader}, m_index{index}
     { set_mode(mode() | Mode::INHERIT); }
 
-    ZipFileEntry(const ZipArchiveEntry::Ptr& p_entry) : ZipFileEntry(p_entry, DataSource::Origin::SOURCE) {}
+    ZipFileEntry(const std::shared_ptr<zip::ZipFileReader>& p_reader, size_t index)
+    : ZipFileEntry(p_reader, index, DataSource::Origin::SOURCE) {}
 
-    DataSource* new_instance(const Object& target, Origin origin) const override { return new ZipFileEntry(mp_entry, origin); }
+    DataSource* new_instance(const Object& target, Origin origin) const override {
+        return new ZipFileEntry(mp_reader, m_index, origin);
+    }
 
     void read(const Object& target) override;
     void write(const Object& target, const Object& cache, const Object&) override {}
 
   private:
-    ZipArchiveEntry::Ptr mp_entry;
+    std::shared_ptr<zip::ZipFileReader> mp_reader;  ///< null for an entry not yet saved
+    size_t m_index;
 
   friend class nodel::filesystem::ZipFile;
 };
@@ -59,27 +66,27 @@ class ZipFileEntry : public File
 
 inline
 void ZipFile::read(const Object& target) {
-    ASSERT(!mp_zip);
+    ASSERT(!mp_reader);
 
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
 
     try {
-        mp_zip = ::ZipFile::Open(fpath.string());
+        mp_reader = std::make_shared<zip::ZipFileReader>(fpath);
     } catch (std::exception& exc) {
         throw NodelException(exc.what());
     }
 
     OrderedMap zip_map;
-    auto entries = mp_zip->GetEntriesCount();
-    for (size_t i=0; i<entries; ++i)
+    const auto& entries = mp_reader->entries();
+    for (size_t i=0; i<entries.size(); ++i)
     {
-        auto p_entry = mp_zip->GetEntry(int(i));
-        if (!p_entry->IsDirectory()) {
-            std::filesystem::path fpath{p_entry->GetFullName()};
+        const auto& entry = entries[i];
+        if (!entry.is_directory()) {
+            std::filesystem::path fpath{entry.name};
             auto r_ser = r_reg->get_serializer(fpath);
-            if (r_ser && p_entry->CanExtract()) {
-                auto p_ds = new impl::ZipFileEntry(p_entry);
+            if (r_ser && !entry.is_encrypted()) {
+                auto p_ds = new impl::ZipFileEntry(mp_reader, i);
                 p_ds->set_options(options());
 
                 KeyList keys;
@@ -116,72 +123,101 @@ void ZipFile::write(const Object& target, const Object& cache, const Object& sav
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
 
-    std::vector<std::stringstream*> streams;
-    Finally finally{ [&streams] () {
-        for (auto p_stream : streams)
-            delete p_stream;
+    // The archive is written to a temporary file, which replaces the original
+    // once it's complete.  Entries not yet loaded are read from the original
+    // archive while writing.
+    auto tmp_fpath = fpath;
+    tmp_fpath += ".tmp";
+
+    bool committed = false;
+    Finally finally{ [&committed, &tmp_fpath] () {
+        if (!committed) {
+            std::error_code ec;
+            std::filesystem::remove(tmp_fpath, ec);
+        }
     }};
 
-    // create new archive
-    free_resources();
-    mp_zip = ZipArchive::Create();
+    // written file entries, and their names in the archive
+    std::vector<std::pair<impl::ZipFileEntry*, std::string>> written;
 
-    // prime stack
-    std::queue<std::pair<OPath, Object>> fifo;
-    for (auto& child: target.iter_values())
-        fifo.push(std::make_pair(child.path(target), child));
+    try {
+        zip::ZipFileWriter writer{tmp_fpath};
 
-    // save entries
-    while (!fifo.empty()) {
-        auto item = fifo.front();
-        auto& rel_path = item.first;
-        auto obj = item.second;
-        fifo.pop();
+        // prime queue
+        std::queue<std::pair<OPath, Object>> fifo;
+        for (auto& child: target.iter_values())
+            fifo.push(std::make_pair(child.path(target), child));
 
-        std::filesystem::path rel_fpath;
-        for (const auto& key : rel_path)
-            rel_fpath /= key.to_str();
+        // save entries
+        while (!fifo.empty()) {
+            auto item = fifo.front();
+            auto& rel_path = item.first;
+            auto obj = item.second;
+            fifo.pop();
 
-        auto item_fpath = fpath / rel_fpath;
+            std::filesystem::path rel_fpath;
+            for (const auto& key : rel_path)
+                rel_fpath /= key.to_str();
 
-        auto p_ds = obj.data_source<impl::ZipFileEntry>();
-        if (p_ds == nullptr) {
-            auto p_entry = mp_zip->CreateEntry(rel_fpath.string());
-            if (looks_like_directory(r_reg, item_fpath, obj)) {
-                p_entry->SetAttributes(ZipArchiveEntry::Attributes::Directory);
-            }
+            auto item_fpath = fpath / rel_fpath;
+            auto name = rel_fpath.generic_string();
 
-            p_ds = new impl::ZipFileEntry(p_entry, Origin::MEMORY);
-            p_ds->set_options(options());
-            p_ds->bind(obj);
-        }
-
-        if (p_ds->mp_entry->IsDirectory()) {
-            for (auto& item: obj.iter_items())
-                fifo.push(std::make_pair(OPath{rel_path, item.first}, item.second));
-        } else {
-            if (r_reg->has_association(item_fpath)) {
+            auto p_ds = obj.data_source<impl::ZipFileEntry>();
+            if (p_ds == nullptr && looks_like_directory(r_reg, item_fpath, obj)) {
+                writer.add_directory(name);
+                for (auto& item: obj.iter_items())
+                    fifo.push(std::make_pair(OPath{rel_path, item.first}, item.second));
+            } else if (r_reg->has_association(item_fpath)) {
                 auto r_serial = r_reg->get_serializer(item_fpath);
-                std::stringstream* p_stream = new std::stringstream();
-                streams.push_back(p_stream);
-                r_serial->write(*p_stream, obj, save_options);
-                p_ds->mp_entry->SetCompressionStream(*p_stream);
+                std::stringstream stream;
+                r_serial->write(stream, obj, save_options);
+                writer.add(name, stream.view());
+
+                if (p_ds == nullptr) {
+                    p_ds = new impl::ZipFileEntry(nullptr, 0, Origin::MEMORY);
+                    p_ds->set_options(options());
+                    p_ds->bind(obj);
+                }
+                written.emplace_back(p_ds, name);
             }
         }
+
+        writer.close();
+    } catch (std::exception& exc) {
+        report_write_error(tmp_fpath.string(), exc.what());
+        return;
     }
 
-    // save archive
-    std::ofstream f_out{fpath, std::ios::out};
+    // replace the original archive
+    if (mp_reader) mp_reader->close();
+    std::error_code ec;
+    std::filesystem::rename(tmp_fpath, fpath, ec);
+    if (ec) {
+        report_write_error(fpath.string(), ec.message());
+        return;
+    }
+    committed = true;
 
-    mp_zip->WriteToStream(f_out);
+    // point the entries at the new archive
+    try {
+        mp_reader = std::make_shared<zip::ZipFileReader>(fpath);
+    } catch (std::exception& exc) {
+        mp_reader.reset();
+        report_write_error(fpath.string(), exc.what());
+        return;
+    }
 
-    if (f_out.bad()) report_write_error(fpath.string(), std::generic_category().message(errno));
-    if (f_out.fail()) report_write_error(fpath.string(), "ostream::fail()");
+    for (auto& [p_ds, name] : written) {
+        auto p_entry = mp_reader->find(name);
+        ASSERT(p_entry != nullptr);
+        p_ds->mp_reader = mp_reader;
+        p_ds->m_index = size_t(p_entry - mp_reader->entries().data());
+    }
 }
 
 inline
 void ZipFile::free_resources() {
-    if (mp_zip) mp_zip.reset();
+    mp_reader.reset();
 }
 
 inline
@@ -191,24 +227,36 @@ void impl::ZipFileEntry::read(const Object& target) {
     auto r_ser = r_reg->get_serializer(fpath);
     ASSERT(r_ser);
 
-    auto p_stream = mp_entry->GetDecompressionStream();
-    Finally finally{ [this] () { this->mp_entry->CloseDecompressionStream(); } };
+    if (!mp_reader) {
+        report_read_error(fpath.string(), "zip entry has not been saved");
+        return;
+    }
 
-    if (p_stream) {
+    try {
+        const auto& entry = mp_reader->entries().at(m_index);
+        auto p_stream = mp_reader->open(entry);
         auto& stream = *p_stream;
-        Object obj = r_ser->read(stream, mp_entry->GetSize());
+        Object obj = r_ser->read(stream, entry.size);
+
+        bool failed = !stream.eof() && stream.fail();
+
+        // read to the end, so the entry's CRC is checked
+        if (!stream.eof()) {
+            stream.clear();
+            stream.ignore(std::numeric_limits<std::streamsize>::max());
+        }
+
         if (!obj.is_valid()) {
             report_read_error(fpath.string(), obj.to_str());
-        } else if (stream.bad()) {
-            report_read_error(fpath.string(), std::generic_category().message(errno));
-        } else if (!stream.eof() && stream.fail()) {
-            report_read_error(fpath.string(), "ostream::fail");
+        } else if (failed) {
+            report_read_error(fpath.string(), "istream::fail");
         } else {
             read_set(target, obj);
         }
+    } catch (std::exception& exc) {
+        report_read_error(fpath.string(), exc.what());
     }
 }
 
 } // namespace filesystem
 } // namespace nodel
-
