@@ -10,7 +10,7 @@ import nodel as nd
 class TestHTable(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
-        self.path = os.path.join(self.dir, 'test.htbl')
+        self.path = os.path.join(self.dir, 'test.htb')
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -60,12 +60,12 @@ class TestHTable(unittest.TestCase):
         del db
 
         wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
-        self.assertEqual(wd['test.htbl']['tea'], 'FTGFOP')
+        self.assertEqual(wd['test.htb']['tea'], 'FTGFOP')
 
     def test_create_by_assigning_to_directory(self):
         wd = nd.bind(f'file://?perm=rw&path={urllib.parse.quote(self.dir)}')
-        wd['test.htbl'] = nd.omap()
-        wd['test.htbl']['tea'] = 'FTGFOP'
+        wd['test.htb'] = nd.omap()
+        wd['test.htb']['tea'] = 'FTGFOP'
         self.assertFalse(os.path.exists(self.path))
         nd.save(wd)
         self.assertTrue(os.path.exists(self.path))
@@ -81,7 +81,7 @@ class TestHTable(unittest.TestCase):
         del db
 
         wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
-        self.assertEqual(dict(nd.iter_items(wd['test.htbl'])), {'tea': 'FTGFOP', 7: 1})
+        self.assertEqual(dict(nd.iter_items(wd['test.htb'])), {'tea': 'FTGFOP', 7: 1})
 
     def file_page_size(self):
         """The page size of the table in the file."""

@@ -25,8 +25,8 @@ using nodel::htbl::ObjectMap;
 
 namespace {
 
-const char* test_path = "test_data/test.htbl";
-const char* swap_path = "test_data/test.htbl.swap";
+const char* test_path = "test_data/test.htb";
+const char* swap_path = "test_data/test.htb.swap";
 
 /// Opens the test file directly, without the DataSource, creating the table
 /// if needed.  The file must not be open through a DB at the same time.
@@ -366,12 +366,12 @@ TEST(HTableDB, FilesystemIntegration) {
     auto wd = std::filesystem::current_path() / "test_data";
 
     Ref<Registry> r_reg = new nodel::filesystem::Registry{default_registry()};
-    r_reg->associate<DB>(".htbl");
+    r_reg->associate<DB>(".htb");
 
     Object test_data = new Directory(r_reg, wd, DataSource::Origin::SOURCE);
-    ASSERT_TRUE(test_data.get("test.htbl"_key) != nil);
-    ASSERT_TRUE(test_data.get("test.htbl"_key).data_source<DB>() != nullptr);
-    EXPECT_EQ(test_data.get("test.htbl"_key).get("tea"_key), "tea");
+    ASSERT_TRUE(test_data.get("test.htb"_key) != nil);
+    ASSERT_TRUE(test_data.get("test.htb"_key).data_source<DB>() != nullptr);
+    EXPECT_EQ(test_data.get("test.htb"_key).get("tea"_key), "tea");
 }
 
 // Page size

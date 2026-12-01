@@ -21,7 +21,7 @@ struct Options
 
     DataSource::Options base;
     bool sync = false;          ///< Make each save durable (see DB::set_sync).
-    std::string ext = ".htbl";
+    std::string ext = ".htb";
 
     /// The hash table page size, in bytes, of new files (see
     /// HashTable::valid_page_size).  Existing files keep their own.
@@ -72,7 +72,7 @@ DataSource* new_db(const std::filesystem::path& path, uint64_t page_size, double
 /////////////////////////////////////////////////////////////////////////////
 /// Returns the page size, in bytes, of a new hash table bound with
 /// @p uri: the @c page_size query parameter, as in
-/// @c htbl://?path=data.htbl&page_size=4096, or @p default_page_size.
+/// @c htbl://?path=data.htb&page_size=4096, or @p default_page_size.
 /// - An existing file keeps its own page size.
 /// @throw std::invalid_argument if the query parameter is not a valid page
 ///   size (see HashTable::valid_page_size).
@@ -96,7 +96,7 @@ uint64_t page_size_of(const URI& uri, uint64_t default_page_size) {
 /////////////////////////////////////////////////////////////////////////////
 /// Returns the auto defragmentation ratio of a hash table bound with
 /// @p uri: the @c auto_defrag_ratio query parameter, as in
-/// @c htbl://?path=data.htbl&auto_defrag_ratio=0.5, or
+/// @c htbl://?path=data.htb&auto_defrag_ratio=0.5, or
 /// @p default_ratio (see DB::set_auto_defrag_ratio).
 /// @throw std::invalid_argument if the query parameter is not a
 ///   non-negative number.
@@ -119,7 +119,7 @@ double auto_defrag_ratio_of(const URI& uri, double default_ratio) {
 /////////////////////////////////////////////////////////////////////////////
 /// Enable and configure the URI "htbl" scheme.
 /// - Enable binding URI with the "htbl" scheme using nodel::bind(const String& uri_spec, ...).
-/// - Create a file association for ".htbl" in the default registry.
+/// - Create a file association for ".htb" in the default registry.
 /// - The hash table page size of a new file is the @c page_size URI
 ///   query parameter, if given, otherwise @c options.page_size (see
 ///   page_size_of).
@@ -162,7 +162,7 @@ void configure(Options options={}) {
 ///   not valid.
 /////////////////////////////////////////////////////////////////////////////
 inline
-void register_file_extension(const Object& fs_obj, const std::string& ext = ".htbl",
+void register_file_extension(const Object& fs_obj, const std::string& ext = ".htb",
                              uint64_t page_size = default_page_size, double auto_defrag_ratio = 0.0) {
     Ref<filesystem::Registry> r_reg = filesystem::get_registry(fs_obj);
     if (!r_reg) {
