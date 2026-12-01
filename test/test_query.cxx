@@ -152,8 +152,13 @@ TEST(Query, FindFiles) {
     std::set<String> found;
     for (auto& obj : result)
         found.insert(obj.path().to_str());
-    EXPECT_EQ(found.size(), 2UL);
-    std::set<String> expected = {"test_data[\"example.txt\"]", "test_data[\"example.zip\"][\"example.txt\"]"};
+    EXPECT_EQ(found.size(), 4UL);
+    std::set<String> expected = {
+        "test_data[\"example.txt\"]",
+        "test_data[\"example.zip\"][\"example.txt\"]",
+        "test_data[\"example.tar\"][\"example.txt\"]",
+        "test_data[\"example.tgz\"][\"example.txt\"]",
+    };
     EXPECT_EQ(found, expected);
 }
 

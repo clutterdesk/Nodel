@@ -181,6 +181,7 @@ file(GLOB NODEL_TEST_SRC
     test/test_pow2_blocks.cxx
     test/test_query.cxx
     test/test_ref.cxx
+    test/test_tar.cxx
     test/test_uri.cxx
     test/test_zip.cxx
 )

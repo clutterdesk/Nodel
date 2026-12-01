@@ -8,6 +8,7 @@
 #include <nodel/serializer/JsonSerializer.hxx>
 #include <nodel/serializer/StringSerializer.hxx>
 #include <nodel/filesystem/ZipFile.hxx>
+#include <nodel/filesystem/TarFile.hxx>
 
 namespace nodel::filesystem {
 
@@ -27,6 +28,8 @@ void init_default_registry(Registry& registry) {
     registry.associate(".csv", new CsvSerializer());
     registry.associate(".txt", new StringSerializer());
     registry.associate<ZipFile>(".zip");
+    registry.associate<TarFile>(".tar");
+    registry.associate<TarFile>(".tgz");
 }
 
 } // namespace impl
