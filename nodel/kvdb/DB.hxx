@@ -98,7 +98,7 @@ class DB : public nodel::DataSource
     std::unique_ptr<nodel::DataSource::ItemIterator> item_iter(const Slice&) override;
 
   private:
-    void open(const std::filesystem::path& path, bool create_if_missing);
+    bool open(const std::filesystem::path& path, bool create_if_missing);
 
   private:
     std::filesystem::path m_path;
@@ -112,12 +112,12 @@ class DB : public nodel::DataSource
 };
 
 
+/// The database is opened when it is first used, so that the DB may be configured first.
 inline
 DB::DB(const std::filesystem::path& path, Origin origin)
   : nodel::DataSource(Kind::SPARSE, Object::OMAP, origin)
   , m_path{path} {
     m_options.error_if_exists = false;
-    if (!path.empty()) open(path, true);
 }
 
 inline
@@ -234,10 +234,7 @@ std::unique_ptr<nodel::DataSource::ItemIterator> DB::item_iter() {
 
 inline
 std::unique_ptr<nodel::DataSource::KeyIterator> DB::key_iter(const Slice& slice) {
-    if (mp_db == nullptr) {
-        assert (!m_path.empty());
-        open(m_path, true);
-    }
+    if (!open(m_path, true)) return nullptr;
 
     auto p_it = mp_db->NewIterator(m_read_options);
     auto& min = slice.min();
@@ -254,10 +251,7 @@ std::unique_ptr<nodel::DataSource::KeyIterator> DB::key_iter(const Slice& slice)
 
 inline
 std::unique_ptr<nodel::DataSource::ValueIterator> DB::value_iter(const Slice& slice) {
-    if (mp_db == nullptr) {
-        assert (!m_path.empty());
-        open(m_path, true);
-    }
+    if (!open(m_path, true)) return nullptr;
 
     auto p_it = mp_db->NewIterator(m_read_options);
     auto& min = slice.min();
@@ -274,10 +268,7 @@ std::unique_ptr<nodel::DataSource::ValueIterator> DB::value_iter(const Slice& sl
 
 inline
 std::unique_ptr<nodel::DataSource::ItemIterator> DB::item_iter(const Slice& slice) {
-    if (mp_db == nullptr) {
-        assert (!m_path.empty());
-        open(m_path, true);
-    }
+    if (!open(m_path, true)) return nullptr;
 
     auto p_it = mp_db->NewIterator(m_read_options);
     auto& min = slice.min();
@@ -292,16 +283,26 @@ std::unique_ptr<nodel::DataSource::ItemIterator> DB::item_iter(const Slice& slic
     return std::make_unique<ItemIterator>(this, p_it, slice);
 }
 
+/// Opens the database, if it is not already open.
+/// @return False if the database could not be opened, and the error was
+/// reported without throwing.
 inline
-void DB::open(const std::filesystem::path& path, bool create_if_missing) {
-    ASSERT(mp_db == nullptr);
+bool DB::open(const std::filesystem::path& path, bool create_if_missing) {
+    if (mp_db != nullptr) return true;
+    if (path.empty()) {
+        report_read_error("kvdb DataSource has no path");
+        return false;
+    }
     m_options.create_if_missing = create_if_missing;
     m_options.comparator = new nodel::kvdb::Comparator();
     auto status = DBManager::get_instance().open(m_options, path.string(), mp_db);
     if (!status.ok()) {
         report_read_error(status.ToString());
+        mp_db = nullptr;
+        return false;
     }
     m_open_path = path;
+    return true;
 }
 
 inline
@@ -316,8 +317,7 @@ void DB::configure(const Object& uri) {
 
 inline
 void DB::read(const Object& target) {
-    if (mp_db == nullptr)
-        open(m_path.empty()? nodel::filesystem::path(target): m_path, true);
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path, true)) return;
 
     auto p_it = mp_db->NewIterator(m_read_options);
     if (p_it != nullptr) {
@@ -344,8 +344,7 @@ void DB::write(const Object& target, const Object& data, const Object& options) 
 
 inline
 Object DB::read_key(const Object& target, const Key& key) {
-    if (mp_db == nullptr)
-        open(m_path.empty()? nodel::filesystem::path(target): m_path, true);
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path, true)) return nil;
 
     auto db_key = serialize(key);
     std::string data;
@@ -370,8 +369,7 @@ void DB::write_key(const Object& target, const Key& key, const Object& value) {
 
 inline
 void DB::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
-    if (mp_db == nullptr)
-        open(m_path.empty()? nodel::filesystem::path(target): m_path, true);
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path, true)) return;
 
     ::rocksdb::WriteBatch batch;
 

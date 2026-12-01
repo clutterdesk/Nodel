@@ -244,12 +244,34 @@ TEST(DB, FilesystemIntegration) {
     auto wd = std::filesystem::current_path() / "test_data";
 
     Ref<Registry> r_reg = new nodel::filesystem::Registry{default_registry()};
-    r_reg->associate<DB>(".kvdb");
-
     Object test_data = new Directory(r_reg, wd, DataSource::Origin::SOURCE);
+    nodel::kvdb::register_directory_extension(test_data);
+
     ASSERT_TRUE(test_data.get("test.kvdb"_key) != nil);
     ASSERT_TRUE(test_data.get("test.kvdb"_key).data_source<DB>() != nullptr);
     EXPECT_EQ(test_data.get("test.kvdb"_key).get("tea"_key), "tea");
+}
+
+TEST(DB, FilesystemIterate) {
+    build_db();
+    Finally finally{ []() { delete_db(); } };
+
+    using namespace nodel::filesystem;
+    auto wd = std::filesystem::current_path() / "test_data";
+
+    Ref<Registry> r_reg = new nodel::filesystem::Registry{default_registry()};
+    Object test_data = new Directory(r_reg, wd, DataSource::Origin::SOURCE);
+    nodel::kvdb::register_directory_extension(test_data);
+
+    // iterate without first reading, so the DB is opened by the iterator
+    bool found = false;
+    for (auto& [key, value] : test_data.get("test.kvdb"_key).iter_items()) {
+        if (key == "tea"_key) {
+            EXPECT_EQ(value, "tea");
+            found = true;
+        }
+    }
+    EXPECT_TRUE(found);
 }
 
 } // end namespace

@@ -25,6 +25,21 @@ struct Options
     std::string db_ext = ".kvdb";
 };
 
+namespace detail {
+
+/// Returns a new DB for the database at @p path, if given, configured with @p options.
+inline
+DataSource* new_db(const std::filesystem::path& path, DataSource::Origin origin, const Options& options) {
+    auto p_ds = new kvdb::DB(path, origin);
+    p_ds->set_options(options.base);
+    p_ds->set_db_options(options.db);
+    p_ds->set_read_options(options.db_read);
+    p_ds->set_write_options(options.db_write);
+    return p_ds;
+}
+
+} // namespace detail
+
 /////////////////////////////////////////////////////////////////////////////
 /// Enable and configure the URI "kvdb" scheme.
 /// - Enable binding URI with the "kvdb" scheme using nodel::bind(const String& uri_spec, ...).
@@ -34,15 +49,13 @@ struct Options
 inline
 void configure(Options options={}) {
     register_uri_scheme("kvdb", [options] (const URI& uri, DataSource::Origin origin) -> DataSource* {
-        auto p_ds = new kvdb::DB(origin);
-        p_ds->set_options(options.base);
-        p_ds->set_db_options(options.db);
-        p_ds->set_read_options(options.db_read);
-        p_ds->set_write_options(options.db_write);
-        return p_ds;
+        return detail::new_db({}, origin, options);
     });
 
-    filesystem::default_registry().associate<kvdb::DB>(options.db_ext);
+    filesystem::default_registry().associate(options.db_ext,
+        [options] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
+            return detail::new_db(path, origin, options);
+        });
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -60,7 +73,9 @@ void register_directory_extension(const Object& fs_obj, const std::string& ext =
         WARN("Argument must be a filesystem directory object.");
         return;
     }
-    r_reg->associate<kvdb::DB>(ext);
+    r_reg->associate(ext, [] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
+        return detail::new_db(path, origin, Options{});
+    });
 }
 
 } // namespace nodel::kvdb
