@@ -11,7 +11,7 @@
 /// in native byte order.
 ///
 /// @code
-///   offset 0          Pow2FileHeader (1520 bytes)
+///   offset 0          Pow2FileHeader (2000 bytes)
 ///                       magic[8]          8 x 64-bit magic value
 ///                       version           format version
 ///                       root_exponent     size exponent of the root, or 0
@@ -20,7 +20,8 @@
 ///                       free_heads[60]    first free block of each size, or null
 ///                       free_tails[60]    last free block of each size, or null
 ///                       block_counts[60]  number of blocks of each size
-///   offset 1520       blocks, each 2^e bytes and starting at a multiple of 2^e
+///                       free_counts[60]   number of free blocks of each size
+///   offset 2000       blocks, each 2^e bytes and starting at a multiple of 2^e
 ///                     ...
 ///   file size         (end of the last block)
 ///
@@ -50,6 +51,8 @@
 ///   blocks, which are put on their free lists, so no space is lost.
 /// - Every byte after the header belongs to exactly one block, so the block
 ///   counts, times the block sizes, sum to the file size less the header.
+/// - The free count of each size is the length of its free list, so the
+///   free space is known without walking the lists.
 ///
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
@@ -67,6 +70,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace nodel::htable {
 
@@ -98,7 +102,7 @@ struct Pow2FileHeader
         0x378f06086cf423db
     };
 
-    static constexpr uint32_t current_version = 0;
+    static constexpr uint32_t current_version = 1;
     static constexpr size_t   list_count      = 60;
 
     std::array<uint64_t, 8>          magic;
@@ -109,9 +113,10 @@ struct Pow2FileHeader
     std::array<FilePtr, list_count>  free_heads;     ///< First free block of each size, or null.
     std::array<FilePtr, list_count>  free_tails;     ///< Last free block of each size, or null.
     std::array<uint64_t, list_count> block_counts;   ///< Number of blocks of each size, free or allocated.
+    std::array<uint64_t, list_count> free_counts;    ///< Number of free blocks of each size.
 };
 
-static_assert(sizeof(Pow2FileHeader) == 1520);
+static_assert(sizeof(Pow2FileHeader) == 2000);
 static_assert(sizeof(Pow2FileHeader) % block_alignment == 0);
 
 /////////////////////////////////////////////////////////////////////////////
@@ -176,6 +181,7 @@ struct Pow2Sizes
 
 class Pow2Block;
 class Pow2BlockFile;
+struct Pow2BlockFileTestAccess;
 
 namespace detail {
 
@@ -210,6 +216,8 @@ class Pow2FileState : public Pow2Sizes
     void close() noexcept;
     void sync();
     void validate() const;
+    void defragment();
+    double fragmentation() const;
     bool is_open() const { return m_storage.is_open(); }
 
     Pow2Addr allocate(uint64_t size);
@@ -219,6 +227,7 @@ class Pow2FileState : public Pow2Sizes
     const void* data(Pow2Addr block) const { return m_storage.data(check_block(block), block.size()); }
 
     uint64_t block_count(unsigned exponent) const { return m_hdr.block_counts[index_of(exponent)]; }
+    uint64_t free_count(unsigned exponent) const  { return m_hdr.free_counts[index_of(exponent)]; }
 
     Pow2Addr free_head(unsigned exponent) const { return list_block(m_hdr.free_heads[index_of(exponent)], exponent); }
     Pow2Addr free_tail(unsigned exponent) const { return list_block(m_hdr.free_tails[index_of(exponent)], exponent); }
@@ -244,7 +253,7 @@ class Pow2FileState : public Pow2Sizes
     FilePtr read_next(FilePtr block) const          { FilePtr p; m_storage.read(block, &p, sizeof(p)); return p; }
     void    write_next(FilePtr block, FilePtr next) { m_storage.write(block, &next, sizeof(next)); }
 
-    void push_free(FilePtr first, FilePtr last, unsigned exponent);
+    void push_free(FilePtr first, FilePtr last, uint64_t count, unsigned exponent);
     void check_header() const;
     [[noreturn]] void corrupt(const char* what) const;
     void grow(unsigned exponent);
@@ -407,6 +416,11 @@ class Pow2BlockFile : public Pow2Sizes
     void validate() const { st().validate(); }
     bool is_open() const  { return mp_state != nullptr; }
 
+    /// Estimates the fragmentation of the file, as the fraction of the space
+    /// in blocks that is in free blocks, from 0 (none free) to 1 (all free).
+    /// See @ref detail::Pow2FileState::fragmentation.
+    double fragmentation() const { return st().fragmentation(); }
+
     [[nodiscard]] Pow2Block allocate(uint64_t size);
 
     void*       data(Pow2Addr block)       { return st().data(block); }
@@ -418,6 +432,9 @@ class Pow2BlockFile : public Pow2Sizes
     uint64_t file_size() const   { return mp_state? mp_state->m_storage.size(): 0; }
     /// Number of blocks of 2^@p exponent bytes in the file, free or allocated.
     uint64_t block_count(unsigned exponent) const { return st().block_count(exponent); }
+    /// Number of free blocks of 2^@p exponent bytes, the length of their
+    /// free list.
+    uint64_t free_count(unsigned exponent) const  { return st().free_count(exponent); }
 
     /// Traversal of the free list for 2^@p exponent byte blocks, from head
     /// to tail.  The end of the list is a null block.
@@ -437,6 +454,9 @@ class Pow2BlockFile : public Pow2Sizes
 
   private:
     friend class Pow2Block;
+    friend struct Pow2BlockFileTestAccess;
+
+    void defragment(const std::filesystem::path& path);
 
     detail::Pow2FileState& st() const {
         if (mp_state == nullptr)
@@ -541,6 +561,31 @@ Pow2Block Pow2BlockFile::allocate(uint64_t size) {
 }
 
 /////////////////////////////////////////////////////////////////////////////
+/// Defragments the block file at @p path, which this object must not have
+/// open, and which no other object may have open.
+/// - Allocated blocks are not moved, as their addresses are stored by the
+///   application, so only free space is reclaimed: the free blocks at the
+///   end of the file are removed, and the file truncated.
+/// - Each free list is rebuilt in file order, so that allocation takes the
+///   lowest free blocks first, which leaves the end of the file free to be
+///   reclaimed by a later defragmentation.
+/// - The whole file is validated first, and left unchanged if it is
+///   invalid.  It takes time proportional to n log n, for n free blocks,
+///   and memory proportional to n.
+/// @throw BlockFileError if this object has a file open, or the file cannot
+///   be opened, is invalid, or cannot be resized.
+/////////////////////////////////////////////////////////////////////////////
+inline
+void Pow2BlockFile::defragment(const std::filesystem::path& path) {
+    if (is_open())
+        throw BlockFileError("block file is open");
+    detail::Pow2FileState state;
+    state.open(path);
+    state.defragment();
+    state.sync();
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // detail::Pow2FileState
 /////////////////////////////////////////////////////////////////////////////
 
@@ -607,8 +652,8 @@ void Pow2FileState::sync() {
 /// Checks the structure of the whole file, in time proportional to the
 /// number of free blocks:
 /// - Every link in each free list is a block of that size in the file.
-/// - Each list is acyclic, no longer than the number of blocks of its size,
-///   and ends at its tail.
+/// - Each list is acyclic, its length is the free count of its size, and
+///   it ends at its tail.
 /// @throw BlockFileError describing the first inconsistency found.
 /////////////////////////////////////////////////////////////////////////////
 inline
@@ -619,7 +664,7 @@ void Pow2FileState::validate() const {
 
     for (size_t i = 0; i < list_count; ++i) {
         auto exponent = uint8_t(i + min_exponent);
-        uint64_t limit = m_hdr.block_counts[i];
+        uint64_t limit = m_hdr.free_counts[i];
         uint64_t count = 0;
         FilePtr last = null_fptr;
         for (FilePtr curr = m_hdr.free_heads[i]; curr != null_fptr; curr = read_next(curr)) {
@@ -628,9 +673,82 @@ void Pow2FileState::validate() const {
                 corrupt("free list");
             last = curr;
         }
-        if (last != m_hdr.free_tails[i])
+        if (count != limit || last != m_hdr.free_tails[i])
             corrupt("free list");
     }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Estimates the fragmentation of the file, as the fraction of the space in
+/// blocks that is in free blocks: 0 if every block is allocated, or there
+/// are no blocks, and 1 if every block is free.
+/// - Blocks are never split or coalesced, so a free block can only be reused
+///   by an allocation of its own size, and free space is the measure of
+///   fragmentation.
+/// - It is an estimate, because the free space includes blocks from the
+///   last growth of each size, and from carved alignment gaps, which have
+///   not yet been allocated, so a small or young file may read as
+///   fragmented.  The space lost to rounding requests up to a power of two
+///   is not counted, as requested sizes are not stored.
+/// - It takes constant time, as the free count of each size is kept.
+/// @throw BlockFileError if the file is closed.
+/////////////////////////////////////////////////////////////////////////////
+inline
+double Pow2FileState::fragmentation() const {
+    if (!is_open())
+        throw BlockFileError("block file is not open");
+
+    uint64_t block_bytes = m_storage.size() - header_size;
+    if (block_bytes == 0) return 0.0;
+
+    // The free counts are at most the block counts (see check_header), and
+    // the blocks tile the file, so this cannot overflow.
+    uint64_t free_bytes = 0;
+    for (size_t i = 0; i < list_count; ++i)
+        free_bytes += m_hdr.free_counts[i] << (i + min_exponent);
+    return double(free_bytes) / double(block_bytes);
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Removes the free blocks at the end of the file, truncating it, and
+/// rebuilds each free list in file order.  See
+/// @ref Pow2BlockFile::defragment.
+/// - The free blocks are sorted by file pointer.  The last block of the file
+///   is free exactly when the highest free block ends at the end of the
+///   file, as the blocks tile the file.
+/////////////////////////////////////////////////////////////////////////////
+inline
+void Pow2FileState::defragment() {
+    validate();
+
+    std::vector<Pow2Addr> free;
+    for (size_t i = 0; i < list_count; ++i) {
+        auto exponent = uint8_t(i + min_exponent);
+        free.reserve(free.size() + m_hdr.free_counts[i]);
+        for (FilePtr curr = m_hdr.free_heads[i]; curr != null_fptr; curr = read_next(curr))
+            free.push_back({curr, exponent});
+    }
+    std::sort(free.begin(), free.end(), [] (auto& a, auto& b) { return a.ptr < b.ptr; });
+
+    // Find the free blocks at the end, and truncate them before changing
+    // the header, so that the file is unchanged if resizing fails.
+    uint64_t end = m_storage.size();
+    size_t   keep = free.size();
+    while (keep > 0 && free[keep - 1].ptr + free[keep - 1].size() == end)
+        end = free[--keep].ptr;
+    if (end != m_storage.size())
+        m_storage.resize(end);
+
+    auto& hdr = header();
+    for (size_t k = keep; k < free.size(); ++k)
+        --hdr.block_counts[index_of(free[k].exponent)];
+    free.resize(keep);
+
+    hdr.free_heads.fill(null_fptr);
+    hdr.free_tails.fill(null_fptr);
+    hdr.free_counts.fill(0);
+    for (auto block : free)
+        push_free(block.ptr, block.ptr, 1, block.exponent);
 }
 
 inline
@@ -644,10 +762,13 @@ Pow2Addr Pow2FileState::allocate(uint64_t size) {
 
     Pow2Addr block{m_hdr.free_heads[i], (uint8_t)exponent};
     check_block(block);
+    if (m_hdr.free_counts[i] == 0)
+        corrupt("free list");
     auto& hdr = header();
     hdr.free_heads[i] = read_next(block.ptr);
     if (hdr.free_heads[i] == null_fptr)
         hdr.free_tails[i] = null_fptr;
+    --hdr.free_counts[i];
     return block;
 }
 
@@ -668,7 +789,7 @@ void Pow2FileState::deallocate(Pow2Addr block) {
     if (block.ptr == m_hdr.free_heads[i] || block.ptr == m_hdr.free_tails[i])
         throw BlockFileError("block is already free: " + std::to_string(block.ptr));
 
-    push_free(block.ptr, block.ptr, block.exponent);
+    push_free(block.ptr, block.ptr, 1, block.exponent);
     if (m_hdr.root == block.ptr) {
         auto& hdr = header();
         hdr.root = null_fptr;
@@ -710,18 +831,19 @@ void Pow2FileState::flush_header() {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-/// Appends the chain of free blocks from @p first to @p last, whose links
-/// before @p last must already be written, to the tail of the free list for
-/// 2^@p exponent byte blocks.
+/// Appends the chain of @p count free blocks from @p first to @p last, whose
+/// links before @p last must already be written, to the tail of the free
+/// list for 2^@p exponent byte blocks.
 /////////////////////////////////////////////////////////////////////////////
 inline
-void Pow2FileState::push_free(FilePtr first, FilePtr last, unsigned exponent) {
+void Pow2FileState::push_free(FilePtr first, FilePtr last, uint64_t count, unsigned exponent) {
     size_t i = index_of(exponent);
     write_next(last, null_fptr);
     auto& hdr = header();
     if (hdr.free_tails[i] == null_fptr) hdr.free_heads[i] = first;
     else                                write_next(hdr.free_tails[i], first);
     hdr.free_tails[i] = last;
+    hdr.free_counts[i] += count;
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -757,7 +879,10 @@ void Pow2FileState::check_header() const {
         unsigned exponent = unsigned(i + min_exponent);
         FilePtr head = hdr.free_heads[i];
         FilePtr tail = hdr.free_tails[i];
-        if ((head == null_fptr) != (tail == null_fptr))
+        if ((head == null_fptr) != (tail == null_fptr) ||
+            (head == null_fptr) != (hdr.free_counts[i] == 0) ||
+            hdr.free_counts[i] > hdr.block_counts[i] ||
+            (hdr.free_counts[i] == 1 && head != tail))
             corrupt("free list");
         if (head != null_fptr) {
             check_block({head, (uint8_t)exponent});
@@ -812,7 +937,7 @@ void Pow2FileState::grow(unsigned exponent) {
     auto& hdr = header();
     for (FilePtr off = old_size; off < start;) {
         auto e = (unsigned)std::countr_zero(off);
-        push_free(off, off, e);
+        push_free(off, off, 1, e);
         ++hdr.block_counts[index_of(e)];
         off += uint64_t{1} << e;
     }
@@ -821,7 +946,7 @@ void Pow2FileState::grow(unsigned exponent) {
     FilePtr last = start + ((count - 1) << exponent);
     for (FilePtr block = start; block < last; block += bs)
         write_next(block, block + bs);
-    push_free(start, last, exponent);
+    push_free(start, last, count, exponent);
     hdr.block_counts[i] += count;
 }
 

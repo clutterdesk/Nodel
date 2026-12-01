@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include <nodel/htable/Pow2BlockFile.hxx>
 
+#include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +15,13 @@
 #include <vector>
 
 using namespace nodel::htable;
+
+namespace nodel::htable {
+struct Pow2BlockFileTestAccess
+{
+    static void defragment(Pow2BlockFile& f, const std::filesystem::path& path) { f.defragment(path); }
+};
+} // namespace nodel::htable
 
 class Pow2BlockFileTest : public ::testing::Test
 {
@@ -33,6 +42,12 @@ class Pow2BlockFileTest : public ::testing::Test
             list.push_back(b.ptr);
         }
         return list;
+    }
+
+    /// Expects the free count of every size to be the length of its list.
+    static void expect_free_counts(const Pow2BlockFile& f) {
+        for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e)
+            EXPECT_EQ(f.free_count(e), free_list(f, e).size()) << "exponent " << e;
     }
 
     /// Total bytes in blocks of every size.
@@ -93,12 +108,14 @@ TEST_F(Pow2BlockFileTest, AllocateReturnsSize) {
 
 TEST_F(Pow2BlockFileTest, AlignmentGapIsCarved) {
     Pow2BlockFile f{path};
-    // The header is 1520 bytes, so a 2 KiB block starts at 2048, and the gap
-    // becomes a 16-byte block at 1520 and a 512-byte block at 1536.
+    // The header is 2000 bytes, so a 2 KiB block starts at 2048, and the gap
+    // becomes a 16-byte block at 2000 and a 32-byte block at 2016.
     auto b = f.allocate(2048);
     EXPECT_EQ(b.ptr(), 2048u);
-    EXPECT_EQ(free_list(f, 4), std::vector<FilePtr>{1520});
-    EXPECT_EQ(free_list(f, 9), std::vector<FilePtr>{1536});
+    EXPECT_EQ(free_list(f, 4), std::vector<FilePtr>{2000});
+    EXPECT_EQ(free_list(f, 5), std::vector<FilePtr>{2016});
+    EXPECT_EQ(f.free_count(4), 1u);
+    EXPECT_EQ(f.free_count(5), 1u);
     EXPECT_EQ(block_bytes(f), f.file_size() - Pow2BlockFile::header_size);
     EXPECT_NO_THROW(f.validate());
 }
@@ -150,6 +167,91 @@ TEST_F(Pow2BlockFileTest, Growth) {
     blocks.push_back(f.allocate(4096));
     EXPECT_EQ(f.block_count(12), 32u);  // grows by the space in 4 KiB blocks
     EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, Fragmentation) {
+    Pow2BlockFile f{path};
+    EXPECT_EQ(f.fragmentation(), 0.0);  // no blocks
+
+    // The free space is the 4 KiB run less one block, plus the carved gap
+    // between the header and the run, which is all free.
+    std::vector<Pow2Block> blocks;
+    blocks.push_back(f.allocate(4096));
+    uint64_t total = block_bytes(f);
+    uint64_t gap   = 4096 - Pow2BlockFile::header_size;
+    EXPECT_DOUBLE_EQ(f.fragmentation(), double(gap + 15 * 4096) / double(total));
+
+    for (int i = 0; i < 15; ++i) blocks.push_back(f.allocate(4096));
+    EXPECT_DOUBLE_EQ(f.fragmentation(), double(gap) / double(total));
+
+    // Freeing every other block leaves half the run free.
+    for (size_t i = 0; i < blocks.size(); i += 2) blocks[i].reset();
+    EXPECT_EQ(f.free_count(12), 8u);
+    EXPECT_DOUBLE_EQ(f.fragmentation(), double(gap + 8 * 4096) / double(total));
+
+    blocks.clear();
+    EXPECT_DOUBLE_EQ(f.fragmentation(), 1.0);
+
+    f.close();
+    EXPECT_THROW(f.fragmentation(), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, FreeCounts) {
+    Pow2BlockFile f{path};
+    std::mt19937 rng{42};
+    std::vector<Pow2Block> blocks;
+    for (int i = 0; i < 2000; ++i) {
+        if (!blocks.empty() && rng() % 3 == 0) {
+            std::swap(blocks[rng() % blocks.size()], blocks.back());
+            blocks.pop_back();
+        } else {
+            blocks.push_back(f.allocate(uint64_t{1} << (4 + rng() % 10)));
+        }
+    }
+    expect_free_counts(f);
+    EXPECT_NO_THROW(f.validate());
+
+    // The counts persist.
+    blocks.clear();
+    auto counts = [&] {
+        std::vector<uint64_t> v;
+        for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e)
+            v.push_back(f.free_count(e));
+        return v;
+    };
+    auto before = counts();
+    f.close();
+    f.open(path);
+    EXPECT_EQ(counts(), before);
+    expect_free_counts(f);
+    EXPECT_DOUBLE_EQ(f.fragmentation(), 1.0);
+}
+
+TEST_F(Pow2BlockFileTest, ValidateDetectsWrongFreeCount) {
+    Pow2BlockFile f{path};
+    auto a = f.allocate(4096);
+    // Unlink the second block of the list, leaving the head and tail intact.
+    auto head = f.free_head(12);
+    auto skip = f.next_free(f.next_free(head));
+    ASSERT_FALSE(skip.is_null());
+    std::memcpy(f.data(head), &skip.ptr, sizeof(skip.ptr));
+    EXPECT_THROW(f.validate(), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, OpenDetectsBadFreeCount) {
+    {
+        Pow2BlockFile f{path};
+        f.allocate(4096).release();
+    }
+    {
+        // More free blocks than blocks of the size.
+        std::fstream s{path, std::ios::in | std::ios::out | std::ios::binary};
+        uint64_t count = 1000;
+        s.seekp(offsetof(Pow2FileHeader, free_counts) + (12 - Pow2BlockFile::min_exponent) * sizeof(uint64_t));
+        s.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    }
+    Pow2BlockFile f;
+    EXPECT_THROW(f.open(path), BlockFileError);
 }
 
 TEST_F(Pow2BlockFileTest, SizesGrowIndependently) {
@@ -454,4 +556,110 @@ TEST_F(Pow2BlockFileTest, MoveFile) {
     Pow2Block{g, addr}.reset();
     EXPECT_EQ(g.free_tail(6), addr);
     EXPECT_NO_THROW(g.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentTruncatesTrailingFreeBlocks) {
+    std::vector<Pow2Addr> kept;
+    std::vector<FilePtr> run;
+    uint64_t gap_bytes;
+    {
+        Pow2BlockFile f{path};
+        std::vector<Pow2Block> blocks;
+        for (int i = 0; i < 16; ++i) blocks.push_back(f.allocate(4096));
+        gap_bytes = block_bytes(f) - 16 * 4096;
+        for (auto& b : blocks) run.push_back(b.ptr());
+        for (size_t i : {0, 5}) {
+            std::memset(blocks[i].data(), int(i + 1), 4096);
+            kept.push_back(blocks[i].release());
+        }
+        f.set_root(kept[1]);
+        // Free in reverse order, so the free list is not in file order.
+        while (!blocks.empty()) blocks.pop_back();
+    }
+
+    Pow2BlockFile f;
+    Pow2BlockFileTestAccess::defragment(f, path);
+    EXPECT_FALSE(f.is_open());
+
+    f.open(path);
+    EXPECT_NO_THROW(f.validate());
+    EXPECT_EQ(f.file_size(), kept[1].ptr + 4096);
+    EXPECT_EQ(f.block_count(12), 6u);
+    EXPECT_EQ(free_list(f, 12), (std::vector<FilePtr>{run[1], run[2], run[3], run[4]}));
+    EXPECT_EQ(block_bytes(f), f.file_size() - Pow2BlockFile::header_size);
+    EXPECT_DOUBLE_EQ(f.fragmentation(), double(gap_bytes + 4 * 4096) / double(gap_bytes + 6 * 4096));
+    expect_free_counts(f);
+    EXPECT_EQ(f.root(), kept[1]);
+    for (size_t k = 0; k < kept.size(); ++k) {
+        auto p = static_cast<const unsigned char*>(f.data(kept[k]));
+        EXPECT_EQ(p[0], k == 0? 1: 6);
+        EXPECT_EQ(p[4095], k == 0? 1: 6);
+    }
+
+    // Allocation takes the lowest free block first.
+    auto b = f.allocate(4096);
+    EXPECT_EQ(b.ptr(), run[1]);
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentAllFree) {
+    {
+        Pow2BlockFile f{path};
+        auto a = f.allocate(4096);
+        auto b = f.allocate(16);
+        auto c = f.allocate(1 << 20);
+    }
+    Pow2BlockFile f;
+    Pow2BlockFileTestAccess::defragment(f, path);
+    f.open(path);
+    EXPECT_EQ(f.file_size(), Pow2BlockFile::header_size);
+    for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e) {
+        EXPECT_EQ(f.block_count(e), 0u);
+        EXPECT_EQ(f.free_count(e), 0u);
+    }
+    EXPECT_EQ(f.fragmentation(), 0.0);
+    EXPECT_NO_THROW(f.validate());
+    auto a = f.allocate(4096);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentNothingToReclaim) {
+    uint64_t size;
+    {
+        Pow2BlockFile f{path};
+        std::vector<Pow2Block> blocks;
+        for (int i = 0; i < 16; ++i) blocks.push_back(f.allocate(4096));
+        blocks[3].reset();
+        blocks[1].reset();
+        for (auto& b : blocks) b.release();
+        size = f.file_size();
+    }
+    Pow2BlockFile f;
+    Pow2BlockFileTestAccess::defragment(f, path);
+    f.open(path);
+    EXPECT_EQ(f.file_size(), size);
+    auto list = free_list(f, 12);
+    EXPECT_TRUE(std::is_sorted(list.begin(), list.end()));
+    EXPECT_EQ(list.size(), 2u);
+    EXPECT_NO_THROW(f.validate());
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentRequiresClosedFile) {
+    Pow2BlockFile f{path};
+    EXPECT_THROW(Pow2BlockFileTestAccess::defragment(f, path), BlockFileError);
+    EXPECT_TRUE(f.is_open());
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentLeavesInvalidFileUnchanged) {
+    uint64_t size;
+    {
+        Pow2BlockFile f{path};
+        f.allocate(4096).release();
+        auto head = f.free_head(12);
+        FilePtr self = head.ptr;
+        std::memcpy(f.data(head), &self, sizeof(self));  // a cycle
+        size = f.file_size();
+    }
+    Pow2BlockFile f;
+    EXPECT_THROW(Pow2BlockFileTestAccess::defragment(f, path), BlockFileError);
+    EXPECT_EQ(std::filesystem::file_size(path), size);
 }
