@@ -181,7 +181,6 @@ struct Pow2Sizes
 
 class Pow2Block;
 class Pow2BlockFile;
-struct Pow2BlockFileTestAccess;
 
 namespace detail {
 
@@ -388,7 +387,7 @@ class Pow2Block
 /// - The class is not synchronized, and the file must not be opened by more
 ///   than one instance at a time.
 /// - No attempt is made to keep the file consistent if the process exits
-///   during an update.
+///   during an update, unless the update is made by @ref swap_save.
 /////////////////////////////////////////////////////////////////////////////
 class Pow2BlockFile : public Pow2Sizes
 {
@@ -424,6 +423,21 @@ class Pow2BlockFile : public Pow2Sizes
     /// See @ref detail::Pow2FileState::fragmentation.
     double fragmentation() const { return st().fragmentation(); }
 
+    /// Defragments the closed block file at @p path.  See the definition.
+    void defragment(const std::filesystem::path& path);
+
+    /// The path of the swap file used by @ref swap_save for @p path.
+    static std::filesystem::path swap_path(const std::filesystem::path& path) {
+        auto swap = path;
+        swap += ".swap";
+        return swap;
+    }
+
+    /// Atomically replaces the block file at @p path with a modified
+    /// version.  See the definition.
+    template <class Func>
+    static void swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func);
+
     [[nodiscard]] Pow2Block allocate(uint64_t size);
 
     void*       data(Pow2Addr block)       { return st().data(block); }
@@ -457,10 +471,6 @@ class Pow2BlockFile : public Pow2Sizes
 
   private:
     friend class Pow2Block;
-    friend struct Pow2BlockFileTestAccess;
-
-    void defragment(const std::filesystem::path& path);
-
     detail::Pow2FileState& st() const {
         if (mp_state == nullptr)
             throw BlockFileError("block file is not open");
@@ -572,20 +582,66 @@ Pow2Block Pow2BlockFile::allocate(uint64_t size) {
 /// - Each free list is rebuilt in file order, so that allocation takes the
 ///   lowest free blocks first, which leaves the end of the file free to be
 ///   reclaimed by a later defragmentation.
+/// - The file is defragmented atomically and durably, using a swap file
+///   (see @ref swap_save): a copy is defragmented and then replaces the
+///   file, so a crash at any point leaves the file either unchanged or fully
+///   defragmented.  The replacement has reached storage when this returns.
 /// - The whole file is validated first, and left unchanged if it is
 ///   invalid.  It takes time proportional to n log n, for n free blocks,
 ///   and memory proportional to n.
 /// @throw BlockFileError if this object has a file open, or the file cannot
-///   be opened, is invalid, or cannot be resized.
+///   be copied, opened, resized or replaced, or is invalid.
 /////////////////////////////////////////////////////////////////////////////
 inline
 void Pow2BlockFile::defragment(const std::filesystem::path& path) {
     if (is_open())
         throw BlockFileError("block file is open");
-    detail::Pow2FileState state;
-    state.open(path);
-    state.defragment();
-    state.sync();
+    swap_save(path, true, true, [] (Pow2BlockFile& swap_file) {
+        swap_file.st().defragment();
+    });
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Atomically replaces the block file at @p path with a modified version,
+/// using a swap file (see @ref swap_path).
+/// - The swap file is a copy of the file if @p copy is true (cloned, rather
+///   than copied, where the filesystem supports it), and otherwise a new
+///   block file.  @p func is called with the open swap file, which is then
+///   renamed over the file.
+/// - The file must be closed, or synced, if @p copy is true, so that the
+///   copy includes all modifications, and must be closed on Windows, which
+///   cannot copy or replace an open file.
+/// - The swap file is always flushed to storage before the rename, so the
+///   rename cannot reach storage before the data it names, and a crash at
+///   any point leaves the file either unchanged or fully replaced.  A swap
+///   file may be left behind, and is discarded by the next call.
+/// - If @p durable is true, the swap file is fully flushed (see
+///   @ref full_fsync), and the rename is flushed before returning.
+///   Otherwise the flush only orders the writes (see @ref barrier_fsync),
+///   and a crash may lose the replacement, but never corrupt the file.
+/// - If an exception is thrown, the file is unchanged, unless it was thrown
+///   while making the replaced file durable.
+/// @throw BlockFileError if the file cannot be copied, opened, flushed or
+///   replaced, or anything thrown by @p func.
+/////////////////////////////////////////////////////////////////////////////
+template <class Func>
+void Pow2BlockFile::swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func) {
+    auto swap = swap_path(path);
+    std::error_code ec;
+    std::filesystem::remove(swap, ec);
+    try {
+        if (copy) clone_file(path, swap);
+        {
+            Pow2BlockFile swap_file{swap};
+            func(swap_file);
+            swap_file.sync(durable);
+        }
+        replace_file(swap, path, durable);
+    } catch (...) {
+        std::filesystem::remove(swap, ec);
+        throw;
+    }
+    if (durable) sync_directory(path.parent_path());
 }
 
 /////////////////////////////////////////////////////////////////////////////

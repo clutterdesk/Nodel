@@ -46,7 +46,7 @@ class FileManager
           : path{create(path, page_size)}, file{path}, map{file, root_of(file)} {}
 
         /// Modifies the file atomically, using a swap file (see
-        /// @ref swap_save).
+        /// @ref Pow2BlockFile::swap_save).
         /// - @p func is called with a map of a copy of the file, which then
         ///   replaces the file, and the file is reopened.
         /// - The file is either unchanged or fully updated after a process
@@ -67,30 +67,6 @@ class FileManager
         size_t   ref_count = 1;
 
       private:
-        static std::filesystem::path swap_path_of(const std::filesystem::path& path) {
-            auto swap = path;
-            swap += ".swap";
-            return swap;
-        }
-
-        /// Atomically replaces the file at @p path with a modified version.
-        /// - The swap file is a copy of the file if @p copy is true (cloned,
-        ///   rather than copied, where the filesystem supports it), and
-        ///   otherwise a new block file.  @p func is called with the open
-        ///   swap file, which is then renamed over the file.
-        /// - The swap file is always flushed to storage before the rename,
-        ///   so the rename cannot reach storage before the data it names,
-        ///   and a crash at any point leaves the file either unchanged or
-        ///   fully replaced.  A swap file may be left behind, and is
-        ///   discarded by the next save.
-        /// - If @p durable is true, the swap file is fully flushed (see
-        ///   @ref full_fsync), and the rename is flushed before returning.
-        ///   Otherwise the flush only orders the writes (see
-        ///   @ref barrier_fsync), and a crash may lose the replacement, but
-        ///   never corrupt the file.
-        template <class Func>
-        static void swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func);
-
         /// Creates the file at @p path holding an empty hash table with
         /// pages of @p page_size bytes, if it does not exist, is empty, or
         /// has no root block.
@@ -132,26 +108,6 @@ class FileManager
     std::unordered_map<std::string, std::unique_ptr<Entry>> m_entries;
 };
 
-template <class Func>
-void FileManager::Entry::swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func) {
-    auto swap = swap_path_of(path);
-    std::error_code ec;
-    std::filesystem::remove(swap, ec);
-    try {
-        if (copy) clone_file(path, swap);
-        {
-            File swap_file{swap};
-            func(swap_file);
-            swap_file.sync(durable);
-        }
-        replace_file(swap, path, durable);
-    } catch (...) {
-        std::filesystem::remove(swap, ec);
-        throw;
-    }
-    if (durable) sync_directory(path.parent_path());
-}
-
 inline
 const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size) {
     std::error_code ec;
@@ -165,7 +121,7 @@ const std::filesystem::path& FileManager::Entry::create(const std::filesystem::p
             return path;
     }
 
-    swap_save(path, exists, true, [page_size] (File& file) {
+    File::swap_save(path, exists, true, [page_size] (File& file) {
         file.set_root(Map::create(file, page_size));
     });
     return path;
@@ -175,7 +131,7 @@ template <class Func>
 void FileManager::Entry::update(Func&& func, bool sync) {
     file.close();
     try {
-        swap_save(path, true, sync, [&] (File& swap_file) {
+        File::swap_save(path, true, sync, [&] (File& swap_file) {
             if (swap_file.root().is_null())
                 throw BlockFileError("hash table file has no root (" + path.string() + ")");
             Map swap_map{swap_file, swap_file.root()};

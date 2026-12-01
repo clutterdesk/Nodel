@@ -16,13 +16,6 @@
 
 using namespace nodel::htbl;
 
-namespace nodel::htbl {
-struct Pow2BlockFileTestAccess
-{
-    static void defragment(Pow2BlockFile& f, const std::filesystem::path& path) { f.defragment(path); }
-};
-} // namespace nodel::htbl
-
 class Pow2BlockFileTest : public ::testing::Test
 {
   protected:
@@ -32,7 +25,10 @@ class Pow2BlockFileTest : public ::testing::Test
         std::filesystem::remove(path);
     }
 
-    void TearDown() override { std::filesystem::remove(path); }
+    void TearDown() override {
+        std::filesystem::remove(path);
+        std::filesystem::remove(Pow2BlockFile::swap_path(path));
+    }
 
     /// Returns the free list for 2^exponent byte blocks, from head to tail.
     static std::vector<FilePtr> free_list(const Pow2BlockFile& f, unsigned exponent) {
@@ -578,7 +574,7 @@ TEST_F(Pow2BlockFileTest, DefragmentTruncatesTrailingFreeBlocks) {
     }
 
     Pow2BlockFile f;
-    Pow2BlockFileTestAccess::defragment(f, path);
+    f.defragment(path);
     EXPECT_FALSE(f.is_open());
 
     f.open(path);
@@ -609,7 +605,7 @@ TEST_F(Pow2BlockFileTest, DefragmentAllFree) {
         auto c = f.allocate(1 << 20);
     }
     Pow2BlockFile f;
-    Pow2BlockFileTestAccess::defragment(f, path);
+    f.defragment(path);
     f.open(path);
     EXPECT_EQ(f.file_size(), Pow2BlockFile::header_size);
     for (unsigned e = Pow2BlockFile::min_exponent; e <= Pow2BlockFile::max_exponent; ++e) {
@@ -634,7 +630,7 @@ TEST_F(Pow2BlockFileTest, DefragmentNothingToReclaim) {
         size = f.file_size();
     }
     Pow2BlockFile f;
-    Pow2BlockFileTestAccess::defragment(f, path);
+    f.defragment(path);
     f.open(path);
     EXPECT_EQ(f.file_size(), size);
     auto list = free_list(f, 12);
@@ -645,7 +641,7 @@ TEST_F(Pow2BlockFileTest, DefragmentNothingToReclaim) {
 
 TEST_F(Pow2BlockFileTest, DefragmentRequiresClosedFile) {
     Pow2BlockFile f{path};
-    EXPECT_THROW(Pow2BlockFileTestAccess::defragment(f, path), BlockFileError);
+    EXPECT_THROW(f.defragment(path), BlockFileError);
     EXPECT_TRUE(f.is_open());
 }
 
@@ -660,6 +656,24 @@ TEST_F(Pow2BlockFileTest, DefragmentLeavesInvalidFileUnchanged) {
         size = f.file_size();
     }
     Pow2BlockFile f;
-    EXPECT_THROW(Pow2BlockFileTestAccess::defragment(f, path), BlockFileError);
+    EXPECT_THROW(f.defragment(path), BlockFileError);
     EXPECT_EQ(std::filesystem::file_size(path), size);
+    EXPECT_FALSE(std::filesystem::exists(Pow2BlockFile::swap_path(path)));
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentReplacesStaleSwapFile) {
+    {
+        Pow2BlockFile f{path};
+        f.set_root(f.allocate(16).release());
+        auto freed = f.allocate(4096);  // freed at the end of the scope
+    }
+    auto swap = Pow2BlockFile::swap_path(path);
+    std::ofstream{swap} << "stale";
+
+    Pow2BlockFile f;
+    f.defragment(path);
+    EXPECT_FALSE(std::filesystem::exists(swap));
+    f.open(path);
+    EXPECT_NO_THROW(f.validate());
+    EXPECT_FALSE(f.root().is_null());
 }

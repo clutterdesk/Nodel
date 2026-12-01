@@ -4,7 +4,9 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <filesystem>
+#include <cstdio>
 #include <fstream>
+#include <random>
 #include <stdexcept>
 #include <set>
 #include <string>
@@ -452,6 +454,107 @@ TEST(HTableDB, UriPageSize) {
     EXPECT_THROW(nodel::bind(uri + "&page_size=four"), std::invalid_argument);
     EXPECT_THROW(nodel::bind(uri + "&page_size=1000"), std::invalid_argument);
     EXPECT_THROW(nodel::bind(uri + "&page_size=128"), std::invalid_argument);
+}
+
+
+/// The string stored for entry @p index in the fragmentation test, of
+/// @p length bytes.
+std::string frag_value(size_t index, uint16_t length) {
+    return std::string(length, char('a' + index % 26));
+}
+
+/// Returns the fragmentation of the test file, which must not be open.
+double file_fragmentation() {
+    Pow2BlockFile file{test_path};
+    return file.fragmentation();
+}
+
+/// Fragments a table by repeatedly saving random updates, logging the
+/// fragmentation after each save, then defragments it and checks that the
+/// file shrinks and the data is unchanged.
+/// - The keys are distinct random strings of 1 to 1024 bytes.
+/// - Blocks are never split or coalesced, so updates drawn from a fixed size
+///   distribution just reuse the freed blocks.  To fragment the file, the
+///   value sizes grow in the first half of the rounds, stranding the freed
+///   small blocks, and shrink in the second half, stranding the large ones.
+TEST(HTableDB, Fragmentation) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+
+    constexpr size_t   entry_count    = 10'000;
+    constexpr int      round_count    = 20;
+    constexpr int      update_count   = 1'000;
+    constexpr uint16_t max_key_length = 1024;
+    constexpr uint16_t small_length   = 100;
+    constexpr uint16_t large_length   = 1000;
+
+    std::mt19937 rng{12345};
+    std::uniform_int_distribution<size_t>   pick_index{0, entry_count - 1};
+    std::uniform_int_distribution<uint16_t> pick_key_length{1, max_key_length};
+    std::uniform_int_distribution<int>      pick_char{'!', '~'};
+    std::uniform_int_distribution<uint16_t> pick_small{1, small_length};
+    std::uniform_int_distribution<uint16_t> pick_large{small_length + 1, large_length};
+
+    std::vector<std::string> keys;
+    std::set<std::string> key_set;
+    while (keys.size() < entry_count) {
+        std::string key(pick_key_length(rng), ' ');
+        for (auto& c : key) c = char(pick_char(rng));
+        if (key_set.insert(key).second)
+            keys.push_back(std::move(key));
+    }
+    std::vector<uint16_t> lengths(entry_count);
+
+    {
+        Object db = new DB(test_path, DataSource::Origin::SOURCE);
+        for (size_t i = 0; i < entry_count; ++i) {
+            lengths[i] = pick_small(rng);
+            db.set(Key{keys[i]}, frag_value(i, lengths[i]));
+        }
+        db.save();
+    }
+    std::printf("initial: size=%llu fragmentation=%.4f\n",
+                (unsigned long long)std::filesystem::file_size(test_path), file_fragmentation());
+
+    for (int round = 1; round <= round_count; ++round) {
+        bool grow = round <= round_count / 2;
+        {
+            Object db = new DB(test_path, DataSource::Origin::SOURCE);
+            for (int u = 0; u < update_count; ++u) {
+                auto i = pick_index(rng);
+                lengths[i] = grow? pick_large(rng): pick_small(rng);
+                db.set(Key{keys[i]}, frag_value(i, lengths[i]));
+            }
+            db.save();
+        }
+        std::printf("round %2d: size=%llu fragmentation=%.4f\n", round,
+                    (unsigned long long)std::filesystem::file_size(test_path), file_fragmentation());
+    }
+
+    auto fragmented_size = std::filesystem::file_size(test_path);
+    auto fragmentation   = file_fragmentation();
+    EXPECT_GT(fragmentation, 0.0);
+
+    {
+        Pow2BlockFile file;
+        file.defragment(test_path);
+    }
+
+    auto defragmented_size = std::filesystem::file_size(test_path);
+    std::printf("defragmented: size=%llu (was %llu) fragmentation=%.4f (was %.4f)\n",
+                (unsigned long long)defragmented_size, (unsigned long long)fragmented_size,
+                file_fragmentation(), fragmentation);
+    EXPECT_LT(defragmented_size, fragmented_size);
+    EXPECT_LT(file_fragmentation(), fragmentation);
+
+    with_map([&] (ObjectMap& map) {
+        EXPECT_EQ(map.size(), uint64_t(entry_count));
+        for (size_t i = 0; i < entry_count; ++i) {
+            auto value = map.get(Key{keys[i]});
+            ASSERT_TRUE(value.has_value()) << "entry " << i;
+            ASSERT_EQ(value->to_str(), frag_value(i, lengths[i])) << "entry " << i;
+        }
+    });
 }
 
 } // end namespace
