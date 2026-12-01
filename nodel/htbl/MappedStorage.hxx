@@ -23,6 +23,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOGDI
+#define NOGDI  // wingdi.h defines ERROR, which clashes with nodel::log::Level::ERROR
+#endif
 #include <windows.h>
 #else
 #include <fcntl.h>
