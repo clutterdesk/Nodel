@@ -1,8 +1,41 @@
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import glob
 import sys
+
+
+class parallel_build_ext(build_ext):
+    """Compile the sources of each extension concurrently.
+
+    setuptools compiles the sources of a single extension serially (its --parallel option
+    only parallelizes across extensions), so replace the compiler's compile method with one
+    that dispatches each object to a thread pool. NODEL_PYEXT_JOBS sets the job count.
+    """
+
+    def build_extensions(self):
+        compiler = self.compiler
+        jobs = int(os.environ.get('NODEL_PYEXT_JOBS', 0)) or os.cpu_count() or 1
+
+        def compile(sources, output_dir=None, macros=None, include_dirs=None, debug=0,
+                    extra_preargs=None, extra_postargs=None, depends=None):
+            macros, objects, extra_postargs, pp_opts, build = compiler._setup_compile(
+                output_dir, macros, include_dirs, sources, depends, extra_postargs)
+            cc_args = compiler._get_cc_args(pp_opts, debug, extra_preargs)
+
+            def compile_one(obj):
+                src, ext = build[obj]
+                compiler._compile(obj, src, ext, cc_args, extra_postargs, pp_opts)
+
+            with ThreadPoolExecutor(jobs) as pool:
+                list(pool.map(compile_one, objects))
+            return objects
+
+        compiler.compile = compile
+        super().build_extensions()
+
 
 nodel_rocksdb = int(os.environ.get('NODEL_PYEXT_ROCKSDB_FOUND', False))
 nodel_pyext_include = re.split(r'\s+', os.environ.get('NODEL_PYEXT_INCLUDE'))
@@ -18,6 +51,7 @@ cond_libs = [
 ]
 
 setup(
+    cmdclass={'build_ext': parallel_build_ext},
     ext_modules=[
         Extension(
             name='nodel',
