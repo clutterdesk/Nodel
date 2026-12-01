@@ -2,7 +2,7 @@
 /// @copyright Robert Dunnagan
 #pragma once
 
-#include <nodel/htable/DB.hxx>
+#include <nodel/htbl/DB.hxx>
 #include <nodel/filesystem.hxx>
 #include <nodel/support/logging.hxx>
 
@@ -10,7 +10,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 struct Options
 {
@@ -43,7 +43,7 @@ void check_page_size(uint64_t page_size) {
 /// Returns a new DB configured with @p options and @p page_size.
 inline
 DataSource* new_db(uint64_t page_size, DataSource::Origin origin, const Options& options) {
-    auto p_ds = new htable::DB(origin);
+    auto p_ds = new htbl::DB(origin);
     p_ds->set_options(options.base);
     p_ds->set_sync(options.sync);
     p_ds->set_page_size(page_size);
@@ -55,7 +55,7 @@ DataSource* new_db(uint64_t page_size, DataSource::Origin origin, const Options&
 /////////////////////////////////////////////////////////////////////////////
 /// Returns the page size, in bytes, of a new hash table bound with
 /// @p uri: the @c page_size query parameter, as in
-/// @c htable://?path=data.htbl&page_size=4096, or @p default_page_size.
+/// @c htbl://?path=data.htbl&page_size=4096, or @p default_page_size.
 /// - An existing file keeps its own page size.
 /// @throw std::invalid_argument if the query parameter is not a valid page
 ///   size (see HashTable::valid_page_size).
@@ -77,8 +77,8 @@ uint64_t page_size_of(const URI& uri, uint64_t default_page_size) {
 }
 
 /////////////////////////////////////////////////////////////////////////////
-/// Enable and configure the URI "htable" scheme.
-/// - Enable binding URI with the "htable" scheme using nodel::bind(const String& uri_spec, ...).
+/// Enable and configure the URI "htbl" scheme.
+/// - Enable binding URI with the "htbl" scheme using nodel::bind(const String& uri_spec, ...).
 /// - Create a file association for ".htbl" in the default registry.
 /// - The hash table page size of a new file is the @c page_size URI
 ///   query parameter, if given, otherwise @c options.page_size (see
@@ -90,7 +90,7 @@ inline
 void configure(Options options={}) {
     detail::check_page_size(options.page_size);
 
-    register_uri_scheme("htable", [options] (const URI& uri, DataSource::Origin origin) -> DataSource* {
+    register_uri_scheme("htbl", [options] (const URI& uri, DataSource::Origin origin) -> DataSource* {
         return detail::new_db(page_size_of(uri, options.page_size), origin, options);
     });
 
@@ -125,4 +125,4 @@ void register_file_extension(const Object& fs_obj, const std::string& ext = ".ht
     });
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl

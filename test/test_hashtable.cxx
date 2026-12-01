@@ -2,13 +2,13 @@
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
-#include <nodel/htable/HashTable.hxx>
+#include <nodel/htbl/HashTable.hxx>
 
 #include <filesystem>
 #include <set>
 #include <string>
 
-using namespace nodel::htable;
+using namespace nodel::htbl;
 
 namespace {
 
@@ -17,7 +17,7 @@ uint64_t constant_hash(const Entry&) { return 42; }
 
 /// Hashes that agree in their low 40 bits, so separating keys would take a
 /// directory far larger than the table.
-uint64_t high_hash(const Entry& e) { return nodel::htable::hash(e) << 40; }
+uint64_t high_hash(const Entry& e) { return nodel::htbl::hash(e) << 40; }
 
 } // namespace
 

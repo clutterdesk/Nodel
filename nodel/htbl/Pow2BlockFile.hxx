@@ -58,7 +58,7 @@
 /// @copyright Robert Dunnagan
 #pragma once
 
-#include <nodel/htable/MappedStorage.hxx>
+#include <nodel/htbl/MappedStorage.hxx>
 
 #include <algorithm>
 #include <array>
@@ -72,7 +72,7 @@
 #include <utility>
 #include <vector>
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 /// A byte offset from the start of a block file.
 /// - Offset zero is the file header, so it is never a block, and is used as
@@ -239,8 +239,8 @@ class Pow2FileState : public Pow2Sizes
     FilePtr check_block(Pow2Addr block) const;
 
   private:
-    friend class nodel::htable::Pow2Block;
-    friend class nodel::htable::Pow2BlockFile;
+    friend class nodel::htbl::Pow2Block;
+    friend class nodel::htbl::Pow2BlockFile;
 
     static Pow2Addr list_block(FilePtr ptr, unsigned exponent) {
         return ptr == null_fptr? Pow2Addr{}: Pow2Addr{ptr, (uint8_t)exponent};
@@ -955,4 +955,4 @@ void Pow2FileState::grow(unsigned exponent) {
 }
 
 } // namespace detail
-} // namespace nodel::htable
+} // namespace nodel::htbl

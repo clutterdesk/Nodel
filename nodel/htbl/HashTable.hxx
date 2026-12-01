@@ -1,5 +1,5 @@
 /// @file
-/// An extendible hash table stored in a @ref nodel::htable::Pow2BlockFile:
+/// An extendible hash table stored in a @ref nodel::htbl::Pow2BlockFile:
 /// a directory of 2^depth page addresses, indexed by the low bits of the
 /// key hash, where each page is a block holding many keys.  The directory
 /// doubles, and full pages split, as keys are added, so that a lookup reads
@@ -61,8 +61,8 @@
 /// @copyright Robert Dunnagan
 #pragma once
 
-#include <nodel/htable/Pow2BlockFile.hxx>
-#include <nodel/htable/codec.hxx>
+#include <nodel/htbl/Pow2BlockFile.hxx>
+#include <nodel/htbl/codec.hxx>
 
 #include <algorithm>
 #include <bit>
@@ -76,7 +76,7 @@
 #include <utility>
 #include <vector>
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 /// Hashes an entry with 64-bit FNV-1a, which is stable across platforms and
 /// processes, as an on-disk hash must be, followed by the MurmurHash3
@@ -259,9 +259,9 @@ class HashTable
 
     /// Opens the hash table whose root block is @p root.
     /// @param hash_fn The hash function, which must be the one the table was
-    ///   filled with.  Other than @ref htable::hash, this is for testing.
+    ///   filled with.  Other than @ref htbl::hash, this is for testing.
     /// @throw BlockFileError if @p root is not a hash table.
-    HashTable(Pow2BlockFile& file, Pow2Addr root, HashFunction hash_fn = &htable::hash);
+    HashTable(Pow2BlockFile& file, Pow2Addr root, HashFunction hash_fn = &htbl::hash);
 
     Pow2Addr root() const       { return m_root; }
     uint64_t size() const       { return table().count; }
@@ -794,4 +794,4 @@ void HashTable::Iterator::settle() {
     }
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl

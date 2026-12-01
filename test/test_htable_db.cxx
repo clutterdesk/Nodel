@@ -11,14 +11,14 @@
 
 #include <nodel/core.hxx>
 #include <nodel/filesystem.hxx>
-#include <nodel/htable.hxx>
+#include <nodel/htbl.hxx>
 #include <nodel/support/Finally.hxx>
 
 using namespace nodel;
 
-using DB = nodel::htable::DB;
-using nodel::htable::Pow2BlockFile;
-using nodel::htable::ObjectMap;
+using DB = nodel::htbl::DB;
+using nodel::htbl::Pow2BlockFile;
+using nodel::htbl::ObjectMap;
 
 namespace {
 
@@ -31,7 +31,7 @@ template <class Func>
 void with_map(Func&& func) {
     Pow2BlockFile file{test_path};
     if (file.root().is_null())
-        file.set_root(ObjectMap::create(file, htable::default_page_size));
+        file.set_root(ObjectMap::create(file, htbl::default_page_size));
     ObjectMap map{file, file.root()};
     func(map);
 }
@@ -122,7 +122,7 @@ TEST(HTableDB, FailedUpdateLeavesFileUnchanged) {
     build_db();
     Finally finally{ []() { delete_db(); } };
 
-    auto& fm = htable::FileManager::get_instance();
+    auto& fm = htbl::FileManager::get_instance();
     auto p_entry = fm.open(test_path);
     Finally close{ [&] () { fm.close(p_entry); } };
 
@@ -336,11 +336,11 @@ TEST(HTableDB, IterItemsSlice) {
 TEST(HTableDB, BindNewUnsavedDB) {
     Finally finally{ []() { delete_db(); } };
 
-    nodel::htable::configure();
+    nodel::htbl::configure();
 
     {
         Object data = "{'x': 1, 'y': 2}"_json;
-        Object db = nodel::bind(String{"htable://?perm=rw&path="} + test_path, data);
+        Object db = nodel::bind(String{"htbl://?perm=rw&path="} + test_path, data);
         size_t count = 0;
         for (auto& key : db.iter_keys()) {
             (void)key;
@@ -388,14 +388,14 @@ TEST(HTableDB, PageSize) {
         db.set("x"_key, 1);
         db.save();
     }
-    EXPECT_EQ(file_page_size(), htable::default_page_size);
+    EXPECT_EQ(file_page_size(), htbl::default_page_size);
     delete_db();
 
     {
         auto p_db = new DB(DataSource::Origin::SOURCE);
         p_db->set_page_size(512);
         Object db = p_db;
-        p_db->configure(URI{String{"htable://?perm=rw&path="} + test_path});
+        p_db->configure(URI{String{"htbl://?perm=rw&path="} + test_path});
         db.set("x"_key, 1);
         db.save();
     }
@@ -406,13 +406,13 @@ TEST(HTableDB, PageSize) {
 
 TEST(HTableDB, ConfigurePageSize) {
     delete_db();
-    Finally finally{ []() { delete_db(); nodel::htable::configure(); } };
+    Finally finally{ []() { delete_db(); nodel::htbl::configure(); } };
 
-    nodel::htable::Options options;
+    nodel::htbl::Options options;
     options.page_size = 8192;
-    nodel::htable::configure(options);
+    nodel::htbl::configure(options);
     {
-        Object db = nodel::bind(String{"htable://?perm=rw&path="} + test_path, "{'x': 1}"_json);
+        Object db = nodel::bind(String{"htbl://?perm=rw&path="} + test_path, "{'x': 1}"_json);
         EXPECT_NE(db.data_source<DB>(), nullptr);
         db.save();
     }
@@ -421,17 +421,17 @@ TEST(HTableDB, ConfigurePageSize) {
     EXPECT_EQ(db.get("x"_key), 1);
 
     options.page_size = 0;
-    EXPECT_THROW(nodel::htable::configure(options), std::invalid_argument);
+    EXPECT_THROW(nodel::htbl::configure(options), std::invalid_argument);
     options.page_size = 1000;
-    EXPECT_THROW(nodel::htable::configure(options), std::invalid_argument);
+    EXPECT_THROW(nodel::htbl::configure(options), std::invalid_argument);
 }
 
 TEST(HTableDB, UriPageSize) {
     delete_db();
     Finally finally{ []() { delete_db(); } };
-    nodel::htable::configure();
+    nodel::htbl::configure();
 
-    auto uri = String{"htable://?perm=rw&path="} + test_path;
+    auto uri = String{"htbl://?perm=rw&path="} + test_path;
     {
         Object db = nodel::bind(uri + "&page_size=1024", "{'x': 1, 'y': 2, 'z': 3}"_json);
         db.save();

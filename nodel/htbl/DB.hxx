@@ -4,14 +4,14 @@
 
 #include <nodel/core/Object.hxx>
 #include <nodel/filesystem/Directory.hxx>
-#include <nodel/htable/HashMap.hxx>
+#include <nodel/htbl/HashMap.hxx>
 
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 /// The typed view of the hash table used by @ref DB.
 using ObjectMap = HashMap<Key, Object>;
@@ -499,4 +499,4 @@ void DB::commit(const Object& target, const Object& data, const KeyList& del_key
     }
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl

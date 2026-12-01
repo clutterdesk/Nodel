@@ -1,6 +1,6 @@
 /// @file
 /// Random access to a file through a memory mapping, used as the storage of
-/// the htable block files.
+/// the htbl block files.
 ///
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
@@ -37,7 +37,7 @@
 #endif
 #endif
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 struct BlockFileError : public NodelException
 {
@@ -389,4 +389,4 @@ void sync_directory(const std::filesystem::path& dir) {
 #endif
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl

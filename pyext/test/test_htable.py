@@ -16,7 +16,7 @@ class TestHTable(unittest.TestCase):
         shutil.rmtree(self.dir)
 
     def uri(self, perm):
-        return f'htable://?perm={perm}&path={urllib.parse.quote(self.path)}'
+        return f'htbl://?perm={perm}&path={urllib.parse.quote(self.path)}'
 
     def test_bind_save_reload(self):
         db = nd.bind(self.uri('rw'))

@@ -2,7 +2,7 @@
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
-#include <nodel/htable/Pow2BlockFile.hxx>
+#include <nodel/htbl/Pow2BlockFile.hxx>
 
 #include <algorithm>
 #include <cstddef>
@@ -14,14 +14,14 @@
 #include <string>
 #include <vector>
 
-using namespace nodel::htable;
+using namespace nodel::htbl;
 
-namespace nodel::htable {
+namespace nodel::htbl {
 struct Pow2BlockFileTestAccess
 {
     static void defragment(Pow2BlockFile& f, const std::filesystem::path& path) { f.defragment(path); }
 };
-} // namespace nodel::htable
+} // namespace nodel::htbl
 
 class Pow2BlockFileTest : public ::testing::Test
 {

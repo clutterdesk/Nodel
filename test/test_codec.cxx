@@ -2,7 +2,7 @@
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
-#include <nodel/htable/HashMap.hxx>
+#include <nodel/htbl/HashMap.hxx>
 #include <nodel/parser/json.hxx>
 
 #include <cmath>
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-using namespace nodel::htable;
+using namespace nodel::htbl;
 
 /////////////////////////////////////////////////////////////////////////////
 // Application types, made storable by overloads found through ADL

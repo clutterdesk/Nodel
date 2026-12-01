@@ -1,5 +1,5 @@
 /// @file
-/// A typed map over a @ref nodel::htable::HashTable, which stores each
+/// A typed map over a @ref nodel::htbl::HashTable, which stores each
 /// value as an encoded entry in its own block.
 ///
 /// @b Layout of a value block @n
@@ -14,7 +14,7 @@
 /// @copyright Robert Dunnagan
 #pragma once
 
-#include <nodel/htable/HashTable.hxx>
+#include <nodel/htbl/HashTable.hxx>
 
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +24,7 @@
 #include <string>
 #include <utility>
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 /////////////////////////////////////////////////////////////////////////////
 /// The start of a value block of a @ref HashMap, which is followed by
@@ -170,4 +170,4 @@ Entry HashMap<K, V>::value_of(Pow2Addr addr) const {
     return {p_hdr->type, {reinterpret_cast<const char*>(p_hdr + 1), (size_t)p_hdr->size}};
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl

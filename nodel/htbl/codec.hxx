@@ -24,10 +24,10 @@
 /// @code
 /// namespace app {
 ///   struct Point { int32_t x, y; };
-///   constexpr nodel::htable::EntryType point_type = nodel::htable::entry_type::user;
+///   constexpr nodel::htbl::EntryType point_type = nodel::htbl::entry_type::user;
 ///
-///   inline nodel::htable::Entry
-///   to_entry(nodel::htable::type_tag<Point>, const Point& p, std::string& buffer) {
+///   inline nodel::htbl::Entry
+///   to_entry(nodel::htbl::type_tag<Point>, const Point& p, std::string& buffer) {
 ///       buffer.resize(8);
 ///       std::memcpy(buffer.data(), &p.x, 4);
 ///       std::memcpy(buffer.data() + 4, &p.y, 4);
@@ -35,9 +35,9 @@
 ///   }
 ///
 ///   inline Point
-///   from_entry(nodel::htable::type_tag<Point>, const nodel::htable::Entry& e) {
+///   from_entry(nodel::htbl::type_tag<Point>, const nodel::htbl::Entry& e) {
 ///       if (e.type != point_type || e.data.size() != 8)
-///           throw nodel::htable::EntryTypeError("Point", e.type);
+///           throw nodel::htbl::EntryTypeError("Point", e.type);
 ///       Point p;
 ///       std::memcpy(&p.x, e.data.data(), 4);
 ///       std::memcpy(&p.y, e.data.data() + 4, 4);
@@ -61,7 +61,7 @@
 ///   defined at the end of this file.
 /////////////////////////////////////////////////////////////////////////////
 
-namespace nodel::htable {
+namespace nodel::htbl {
 
 /// The type field of an entry.
 using EntryType = uint8_t;
@@ -252,7 +252,7 @@ T decode(const Entry& e) {
     return from_entry(type_tag<T>{}, e);
 }
 
-} // namespace nodel::htable
+} // namespace nodel::htbl
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -279,45 +279,45 @@ namespace nodel {
 ///   Key, so a table written with built-in key types can be read with Key.
 /////////////////////////////////////////////////////////////////////////////
 inline
-htable::Entry to_entry(htable::type_tag<Key>, const Key& key, std::string& buffer) {
+htbl::Entry to_entry(htbl::type_tag<Key>, const Key& key, std::string& buffer) {
     constexpr Float two_63 = 9223372036854775808.0;   // 2^63
     constexpr Float two_64 = 18446744073709551616.0;  // 2^64
     constexpr UInt  canonical_nan = 0x7ff8000000000000ull;
 
     switch (key.type()) {
-        case Key::NIL:  return htable::encode(nullptr, buffer);
-        case Key::BOOL: return htable::encode((Int)key.as<bool>(), buffer);
-        case Key::INT:  return htable::encode(key.as<Int>(), buffer);
+        case Key::NIL:  return htbl::encode(nullptr, buffer);
+        case Key::BOOL: return htbl::encode((Int)key.as<bool>(), buffer);
+        case Key::INT:  return htbl::encode(key.as<Int>(), buffer);
         case Key::UINT: {
             auto u = key.as<UInt>();
-            return std::in_range<Int>(u)? htable::encode((Int)u, buffer): htable::encode(u, buffer);
+            return std::in_range<Int>(u)? htbl::encode((Int)u, buffer): htbl::encode(u, buffer);
         }
         case Key::FLOAT: {
             auto f = key.as<Float>();
-            if (std::isnan(f)) return htable::encode(std::bit_cast<Float>(canonical_nan), buffer);
+            if (std::isnan(f)) return htbl::encode(std::bit_cast<Float>(canonical_nan), buffer);
             if (std::trunc(f) == f) {
-                if (f >= -two_63 && f < two_63) return htable::encode((Int)f, buffer);
-                if (f >= 0 && f < two_64)       return htable::encode((UInt)f, buffer);
+                if (f >= -two_63 && f < two_63) return htbl::encode((Int)f, buffer);
+                if (f >= 0 && f < two_64)       return htbl::encode((UInt)f, buffer);
             }
-            return htable::encode(f, buffer);
+            return htbl::encode(f, buffer);
         }
-        case Key::STR: return {htable::entry_type::string, key.as<StringView>()};
+        case Key::STR: return {htbl::entry_type::string, key.as<StringView>()};
         default:       throw Key::wrong_type(key.type());
     }
 }
 
-/// @throw htable::EntryTypeError if @p e is not one of the scalar types.
+/// @throw htbl::EntryTypeError if @p e is not one of the scalar types.
 inline
-Key from_entry(htable::type_tag<Key>, const htable::Entry& e) {
-    namespace et = htable::entry_type;
+Key from_entry(htbl::type_tag<Key>, const htbl::Entry& e) {
+    namespace et = htbl::entry_type;
     switch (e.type) {
-        case et::nil:     htable::decode<std::nullptr_t>(e); return nil;
-        case et::boolean: return htable::decode<bool>(e);
-        case et::int64:   return htable::decode<Int>(e);
-        case et::uint64:  return htable::decode<UInt>(e);
-        case et::float64: return htable::decode<Float>(e);
-        case et::string:  return htable::decode<std::string_view>(e);
-        default:          throw htable::EntryTypeError("Key", e.type);
+        case et::nil:     htbl::decode<std::nullptr_t>(e); return nil;
+        case et::boolean: return htbl::decode<bool>(e);
+        case et::int64:   return htbl::decode<Int>(e);
+        case et::uint64:  return htbl::decode<UInt>(e);
+        case et::float64: return htbl::decode<Float>(e);
+        case et::string:  return htbl::decode<std::string_view>(e);
+        default:          throw htbl::EntryTypeError("Key", e.type);
     }
 }
 
@@ -343,7 +343,7 @@ Key from_entry(htable::type_tag<Key>, const htable::Entry& e) {
 /////////////////////////////////////////////////////////////////////////////
 namespace impl::object_codec {
 
-namespace et = htable::entry_type;
+namespace et = htbl::entry_type;
 
 inline void put_varint(std::string& out, uint64_t value) {
     for (; value >= 0x80; value >>= 7)
@@ -416,7 +416,7 @@ class Reader
     explicit Reader(std::string_view data) : m_data{data} {}
 
     /// Reads a container payload, and checks that it is the whole entry.
-    Object read_entry(htable::EntryType type) {
+    Object read_entry(htbl::EntryType type) {
         auto obj = read_container(type);
         if (m_pos != m_data.size()) malformed();
         return obj;
@@ -424,7 +424,7 @@ class Reader
 
   private:
     [[noreturn]] static void malformed() {
-        throw htable::EntryTypeError("malformed Object entry"s);
+        throw htbl::EntryTypeError("malformed Object entry"s);
     }
 
     std::string_view take(uint64_t n) {
@@ -491,7 +491,7 @@ class Reader
 
     /// Every element is at least one byte, so a corrupt count runs out of
     /// data rather than looping indefinitely.
-    Object read_container(htable::EntryType type) {
+    Object read_container(htbl::EntryType type) {
         auto count = varint();
         if (type == et::list) {
             Object list = Object::LIST;
@@ -515,21 +515,21 @@ class Reader
 } // namespace impl::object_codec
 
 inline
-htable::Entry to_entry(htable::type_tag<Object>, const Object& obj, std::string& buffer) {
-    namespace et = htable::entry_type;
+htbl::Entry to_entry(htbl::type_tag<Object>, const Object& obj, std::string& buffer) {
+    namespace et = htbl::entry_type;
     if (obj.is_empty()) throw Object::empty_reference();
     auto type = obj.type();
-    auto container = [&] (htable::EntryType entry_type) -> htable::Entry {
+    auto container = [&] (htbl::EntryType entry_type) -> htbl::Entry {
         buffer.clear();
         impl::object_codec::put_container(buffer, obj, type);
         return {entry_type, buffer};
     };
     switch (type) {
-        case Object::NIL:   return htable::encode(nullptr, buffer);
-        case Object::BOOL:  return htable::encode(obj.as<bool>(), buffer);
-        case Object::INT:   return htable::encode(obj.as<Int>(), buffer);
-        case Object::UINT:  return htable::encode(obj.as<UInt>(), buffer);
-        case Object::FLOAT: return htable::encode(obj.as<Float>(), buffer);
+        case Object::NIL:   return htbl::encode(nullptr, buffer);
+        case Object::BOOL:  return htbl::encode(obj.as<bool>(), buffer);
+        case Object::INT:   return htbl::encode(obj.as<Int>(), buffer);
+        case Object::UINT:  return htbl::encode(obj.as<UInt>(), buffer);
+        case Object::FLOAT: return htbl::encode(obj.as<Float>(), buffer);
         case Object::STR:   return {et::string, obj.as<String>()};
         case Object::LIST:  return container(et::list);
         case Object::SMAP:  return container(et::sorted_map);
@@ -538,21 +538,21 @@ htable::Entry to_entry(htable::type_tag<Object>, const Object& obj, std::string&
     }
 }
 
-/// @throw htable::EntryTypeError if @p e is not an Object, or is malformed.
+/// @throw htbl::EntryTypeError if @p e is not an Object, or is malformed.
 inline
-Object from_entry(htable::type_tag<Object>, const htable::Entry& e) {
-    namespace et = htable::entry_type;
+Object from_entry(htbl::type_tag<Object>, const htbl::Entry& e) {
+    namespace et = htbl::entry_type;
     switch (e.type) {
-        case et::nil:         htable::decode<std::nullptr_t>(e); return nil;
-        case et::boolean:     return htable::decode<bool>(e);
-        case et::int64:       return htable::decode<Int>(e);
-        case et::uint64:      return htable::decode<UInt>(e);
-        case et::float64:     return htable::decode<Float>(e);
-        case et::string:      return htable::decode<std::string_view>(e);
+        case et::nil:         htbl::decode<std::nullptr_t>(e); return nil;
+        case et::boolean:     return htbl::decode<bool>(e);
+        case et::int64:       return htbl::decode<Int>(e);
+        case et::uint64:      return htbl::decode<UInt>(e);
+        case et::float64:     return htbl::decode<Float>(e);
+        case et::string:      return htbl::decode<std::string_view>(e);
         case et::list:        [[fallthrough]];
         case et::sorted_map:  [[fallthrough]];
         case et::ordered_map: return impl::object_codec::Reader{e.data}.read_entry(e.type);
-        default:              throw htable::EntryTypeError("Object", e.type);
+        default:              throw htbl::EntryTypeError("Object", e.type);
     }
 }
 
