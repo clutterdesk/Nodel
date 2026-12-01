@@ -27,15 +27,24 @@
 ///                       heap_start        offset of the lowest key byte
 ///                       garbage           heap bytes of removed keys
 ///                       local_depth
-///                     Slot[slot_count]    growing up from the header
-///                       hash, value, key_offset, key_size,
-///                       value_exponent, key_type, external
+///                     Slot[slot_count]    growing up from the header, 16 bytes each
+///                       value             the value block's FilePtr, with
+///                                         bit (exponent - 1) set
+///                       key               key_offset (25 bits), key_size
+///                                         (24 bits), key_type (8 bits)
 ///                     ...free space...
 ///                     key heap            growing down from the end of the page:
 ///                                         the key bytes, or for a key too large
-///                                         to store in the page, the FilePtr of
-///                                         its own block
+///                                         to store in the page, the FilePtr
+///                                         of its own block
 /// @endcode
+///
+/// - Slots hold no hash: it is recomputed from the key when a page splits.
+/// - A block starts at a multiple of its size, so the low bits of its
+///   FilePtr are zero, and the lowest set bit of a slot's value word gives
+///   the exponent.
+/// - A key is stored in its own block exactly when it is larger than a
+///   sixteenth of the page size, so the slot needs no flag for it.
 ///
 /// - A full page is split on its next local depth bit, doubling the
 ///   directory first if the page's local depth is the global depth.
@@ -93,7 +102,7 @@ using HashFunction = uint64_t (*)(const Entry&);
 struct TableHeader
 {
     static constexpr uint32_t magic_value     = 0x32504854;  // "THP2" little-endian
-    static constexpr uint32_t current_version = 1;
+    static constexpr uint32_t current_version = 2;
 
     uint32_t magic;
     uint32_t version;
@@ -120,22 +129,44 @@ struct PageHeader
 };
 
 /////////////////////////////////////////////////////////////////////////////
-/// One key of a page of a @ref HashTable.
+/// One key of a page of a @ref HashTable, packed into two words (see the
+/// file description).
 /////////////////////////////////////////////////////////////////////////////
 struct Slot
 {
-    uint64_t  hash;
-    FilePtr   value;           ///< The value block, owned by the caller.
-    uint32_t  key_offset;      ///< Offset of the key's heap bytes in the page.
-    uint32_t  key_size;
-    uint8_t   value_exponent;
-    EntryType key_type;
-    uint8_t   external;        ///< The heap holds the FilePtr of the key's own block.
-    uint8_t   reserved[5];
+    static constexpr unsigned offset_bits   = 25;
+    static constexpr unsigned size_bits     = 24;
+    static constexpr unsigned type_shift    = offset_bits + size_bits;
+
+    uint64_t value;  ///< The value block, owned by the caller (see @ref encode).
+    uint64_t key;    ///< key_offset, key_size and key_type; the top 7 bits are zero.
+
+    static Slot make(Pow2Addr value, uint32_t key_offset, uint32_t key_size, EntryType key_type) {
+        return {encode(value), key_offset | uint64_t{key_size} << offset_bits | uint64_t{key_type} << type_shift};
+    }
+
+    /// The value word of a valid, non-null block address.
+    static uint64_t encode(Pow2Addr a) { return a.ptr | (a.size() >> 1); }
+
+    /// The value address, whose exponent is 65 if the slot is corrupt.
+    Pow2Addr value_addr() const {
+        auto e = (unsigned)std::countr_zero(value) + 1;
+        return {value & ~(value & -value), (uint8_t)e};
+    }
+    void set_value(Pow2Addr a) { value = encode(a); }
+
+    uint32_t  key_offset() const { return (uint32_t)(key & mask(offset_bits)); }
+    uint32_t  key_size() const   { return (uint32_t)((key >> offset_bits) & mask(size_bits)); }
+    EntryType key_type() const   { return (EntryType)(key >> type_shift); }
+
+    void set_key_offset(uint32_t offset) { key = (key & ~mask(offset_bits)) | offset; }
+
+  private:
+    static constexpr uint64_t mask(unsigned bits) { return (uint64_t{1} << bits) - 1; }
 };
 
 static_assert(sizeof(PageHeader) == 24);
-static_assert(sizeof(Slot) == 32);
+static_assert(sizeof(Slot) == 16);
 
 /////////////////////////////////////////////////////////////////////////////
 /// An extendible hash table stored in a @ref Pow2BlockFile, mapping key
@@ -143,7 +174,7 @@ static_assert(sizeof(Slot) == 32);
 /// - Values are blocks owned by the caller.  The table stores their
 ///   addresses, and never allocates or deallocates them.
 /// - Keys larger than a sixteenth of the page size are stored in their own
-///   blocks, which the table owns.  Keys are limited to 4 GiB.
+///   blocks, which the table owns.  Keys are limited to 8 MiB.
 /// - The root block never moves, but every other block may move when keys
 ///   are added.
 /// - Pointers into the file are invalidated by allocation, so they are not
@@ -157,8 +188,11 @@ class HashTable
     static constexpr uint64_t default_page_size = 4096;
     static constexpr uint64_t min_page_size     = 256;
     static constexpr uint64_t max_page_size     = uint64_t{1} << 24;
-    static constexpr uint64_t max_key_size      = std::numeric_limits<uint32_t>::max();
+    static constexpr uint64_t max_key_size      = uint64_t{1} << 23;
     static constexpr unsigned max_depth         = 60;
+
+    static_assert(max_page_size < (uint64_t{1} << Slot::offset_bits));
+    static_assert(max_key_size < (uint64_t{1} << Slot::size_bits));
 
     /// True if @p page_size is a power of two from @ref min_page_size to
     /// @ref max_page_size.
@@ -228,7 +262,8 @@ class HashTable
     /// Inserts or replaces the value of @p key.  @p key may refer to the
     /// file's block data.
     /// @return The replaced value, or nullopt if the key was inserted.
-    /// @throw BlockFileError if the key is larger than @ref max_key_size.
+    /// @throw BlockFileError if the key is larger than @ref max_key_size,
+    ///   or @p value is not a valid block address.
     std::optional<Pow2Addr> put(const Entry& key, Pow2Addr value);
 
     /// Removes @p key.
@@ -273,11 +308,20 @@ class HashTable
     PageHeader&  page(FilePtr p) const;
     Slot*        slots(FilePtr p) const { return reinterpret_cast<Slot*>(&page(p) + 1); }
     uint64_t     max_inline_key() const { return page_size() / 16; }
+    bool         external(const Slot& s) const { return s.key_size() > max_inline_key(); }
 
-    static uint64_t heap_bytes(const Slot& s)   { return s.external? sizeof(FilePtr): s.key_size; }
-    static uint64_t heap_bytes(const Record& r) { return r.external? sizeof(FilePtr): r.key_size; }
-    static Pow2Addr key_block_addr(FilePtr ptr, uint32_t size) {
+    uint64_t        heap_bytes(const Slot& s) const { return external(s)? sizeof(FilePtr): s.key_size(); }
+    static uint64_t heap_bytes(const Record& r)     { return r.external? sizeof(FilePtr): r.key_size; }
+
+    /// The block of a key of @p size bytes stored in its own block, read
+    /// from its heap bytes.
+    static Pow2Addr key_block(const char* bytes, uint32_t size) {
+        FilePtr ptr;
+        std::memcpy(&ptr, bytes, sizeof(ptr));
         return {ptr, (uint8_t)Pow2BlockFile::exponent_for(size)};
+    }
+    const char* heap_of(FilePtr p, const Slot& s) const {
+        return reinterpret_cast<const char*>(&page(p)) + s.key_offset();
     }
 
     Entry    key_of(FilePtr p, uint32_t slot) const;
@@ -367,22 +411,23 @@ Entry HashTable::key_of(FilePtr p, uint32_t slot) const {
     auto& hdr = page(p);
     auto& s = slots(p)[slot];
     auto n = heap_bytes(s);
-    if (s.key_offset < hdr.heap_start || n > page_size() - s.key_offset)
+    auto offset = s.key_offset();
+    if (offset < hdr.heap_start || offset > page_size() || n > page_size() - offset)
         throw BlockFileError("corrupt hash table slot: " + std::to_string(p));
-    auto bytes = reinterpret_cast<const char*>(&hdr) + s.key_offset;
-    if (!s.external)
-        return {s.key_type, {bytes, s.key_size}};
+    auto bytes = reinterpret_cast<const char*>(&hdr) + offset;
+    if (!external(s))
+        return {s.key_type(), {bytes, s.key_size()}};
 
-    FilePtr key_block;
-    std::memcpy(&key_block, bytes, sizeof(key_block));
-    auto data = static_cast<const char*>(mp_file->data(key_block_addr(key_block, s.key_size)));
-    return {s.key_type, {data, s.key_size}};
+    auto data = static_cast<const char*>(mp_file->data(key_block(bytes, s.key_size())));
+    return {s.key_type(), {data, s.key_size()}};
 }
 
 inline
 Pow2Addr HashTable::value_of(FilePtr p, uint32_t slot) const {
-    auto& s = slots(p)[slot];
-    return {s.value, s.value_exponent};
+    auto addr = slots(p)[slot].value_addr();
+    if (!Pow2BlockFile::valid_exponent(addr.exponent))
+        throw BlockFileError("corrupt hash table slot: " + std::to_string(p));
+    return addr;
 }
 
 inline
@@ -392,7 +437,7 @@ HashTable::Location HashTable::find(uint64_t h, const Entry& key) const {
         auto  n = page(p).slot_count;
         auto* s = slots(p);
         for (uint32_t i = 0; i < n; ++i) {
-            if (s[i].hash == h && s[i].key_type == key.type && s[i].key_size == key.data.size() &&
+            if (s[i].key_type() == key.type && s[i].key_size() == key.data.size() &&
                 key_of(p, i).data == key.data)
                 return {prev, p, i};
         }
@@ -411,30 +456,30 @@ inline
 std::optional<Pow2Addr> HashTable::put(const Entry& key, Pow2Addr value) {
     if (key.data.size() > max_key_size)
         throw BlockFileError("hash table key too large: " + std::to_string(key.data.size()));
+    if (value.is_null() || !Pow2BlockFile::valid_exponent(value.exponent) || value.ptr % value.size() != 0)
+        throw BlockFileError("invalid hash table value: " + std::to_string(value.ptr));
 
     auto h = mp_hash(key);
     auto loc = find(h, key);
     if (loc.page != null_fptr) {
-        auto& s = slots(loc.page)[loc.slot];
-        Pow2Addr old{s.value, s.value_exponent};
-        s.value = value.ptr;
-        s.value_exponent = value.exponent;
+        auto old = value_of(loc.page, loc.slot);
+        slots(loc.page)[loc.slot].set_value(value);
         return old;
     }
 
     // Copy the key, which may refer to the file, before allocation remaps it.
     Record r{h, value, key.type, (uint32_t)key.data.size(), false, null_fptr, std::string{key.data}};
-    Pow2Block key_block;
+    Pow2Block block;
     if (r.key_size > max_inline_key()) {
-        key_block = mp_file->allocate(r.key_size);
-        std::memcpy(key_block.data(), r.key_data.data(), r.key_size);
+        block = mp_file->allocate(r.key_size);
+        std::memcpy(block.data(), r.key_data.data(), r.key_size);
         r.external  = true;
-        r.key_block = key_block.get().ptr;
+        r.key_block = block.get().ptr;
         r.key_data.clear();
     }
 
     place(r);
-    key_block.release();
+    block.release();
     ++table().count;
     return std::nullopt;
 }
@@ -449,12 +494,9 @@ std::optional<Pow2Addr> HashTable::remove(const Entry& key) {
     auto* s     = slots(p);
     auto  value = value_of(p, loc.slot);
 
-    Pow2Addr key_block;
-    if (s[loc.slot].external) {
-        FilePtr ptr;
-        std::memcpy(&ptr, reinterpret_cast<const char*>(&hdr) + s[loc.slot].key_offset, sizeof(ptr));
-        key_block = key_block_addr(ptr, s[loc.slot].key_size);
-    }
+    Pow2Addr old_block;
+    if (external(s[loc.slot]))
+        old_block = key_block(heap_of(p, s[loc.slot]), s[loc.slot].key_size());
 
     hdr.garbage += (uint32_t)heap_bytes(s[loc.slot]);
     s[loc.slot] = s[--hdr.slot_count];
@@ -468,7 +510,7 @@ std::optional<Pow2Addr> HashTable::remove(const Entry& key) {
     }
 
     --table().count;
-    if (!key_block.is_null()) free_block(key_block);
+    if (!old_block.is_null()) free_block(old_block);
     return value;
 }
 
@@ -490,10 +532,8 @@ void HashTable::destroy() {
             auto  next = hdr.overflow;
             for (uint32_t i = 0; i < hdr.slot_count; ++i) {
                 auto& s = slots(p)[i];
-                if (!s.external) continue;
-                FilePtr ptr;
-                std::memcpy(&ptr, reinterpret_cast<const char*>(&hdr) + s.key_offset, sizeof(ptr));
-                free_block(key_block_addr(ptr, s.key_size));
+                if (external(s))
+                    free_block(key_block(heap_of(p, s), s.key_size()));
             }
             free_block(page_addr(p));
             p = next;
@@ -529,10 +569,9 @@ bool HashTable::append(FilePtr p, const Record& r) {
     auto& hdr = page(p);
     hdr.heap_start -= (uint32_t)heap_bytes(r);
     auto bytes = reinterpret_cast<char*>(&hdr) + hdr.heap_start;
-    if (r.external)            std::memcpy(bytes, &r.key_block, sizeof(FilePtr));
-    else if (r.key_size > 0)   std::memcpy(bytes, r.key_data.data(), r.key_size);
-    slots(p)[hdr.slot_count++] = Slot{r.hash, r.value.ptr, hdr.heap_start, r.key_size,
-                                      r.value.exponent, r.key_type, (uint8_t)r.external, {}};
+    if (r.external)          std::memcpy(bytes, &r.key_block, sizeof(FilePtr));
+    else if (r.key_size > 0) std::memcpy(bytes, r.key_data.data(), r.key_size);
+    slots(p)[hdr.slot_count++] = Slot::make(r.value, hdr.heap_start, r.key_size, r.key_type);
     return true;
 }
 
@@ -549,8 +588,8 @@ void HashTable::compact(FilePtr p) {
     for (uint32_t i = 0; i < hdr.slot_count; ++i) {
         auto n = heap_bytes(s[i]);
         heap -= n;
-        std::memcpy(base + heap, copy.data() + s[i].key_offset, n);
-        s[i].key_offset = (uint32_t)heap;
+        std::memcpy(base + heap, copy.data() + s[i].key_offset(), n);
+        s[i].set_key_offset((uint32_t)heap);
     }
     hdr.heap_start = (uint32_t)heap;
     hdr.garbage = 0;
@@ -562,10 +601,10 @@ void HashTable::collect(FilePtr p, std::vector<Record>& records) const {
     auto& hdr = page(p);
     for (uint32_t i = 0; i < hdr.slot_count; ++i) {
         auto& s = slots(p)[i];
-        auto bytes = reinterpret_cast<const char*>(&hdr) + s.key_offset;
-        Record r{s.hash, {s.value, s.value_exponent}, s.key_type, s.key_size, s.external != 0, null_fptr, {}};
-        if (r.external) std::memcpy(&r.key_block, bytes, sizeof(FilePtr));
-        else            r.key_data.assign(bytes, s.key_size);
+        auto key = key_of(p, i);
+        Record r{mp_hash(key), value_of(p, i), s.key_type(), s.key_size(), external(s), null_fptr, {}};
+        if (r.external) r.key_block = key_block(heap_of(p, s), s.key_size()).ptr;
+        else            r.key_data.assign(key.data);
         records.push_back(std::move(r));
     }
 }
@@ -605,10 +644,9 @@ bool HashTable::can_split(FilePtr p, uint64_t h) const {
     unsigned local = page(p).local_depth;
     uint64_t diff = 0;
     for (auto q = p; q != null_fptr; q = page(q).overflow) {
-        auto  n = page(q).slot_count;
-        auto* s = slots(q);
+        auto n = page(q).slot_count;
         for (uint32_t i = 0; i < n; ++i)
-            diff |= s[i].hash ^ h;
+            diff |= mp_hash(key_of(q, i)) ^ h;
     }
     diff >>= local;
     if (diff == 0) return false;
