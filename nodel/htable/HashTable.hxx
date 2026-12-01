@@ -76,7 +76,7 @@
 #include <utility>
 #include <vector>
 
-namespace nodel::htable::pow2 {
+namespace nodel::htable {
 
 /// Hashes an entry with 64-bit FNV-1a, which is stable across platforms and
 /// processes, as an on-disk hash must be, followed by the MurmurHash3
@@ -259,9 +259,9 @@ class HashTable
 
     /// Opens the hash table whose root block is @p root.
     /// @param hash_fn The hash function, which must be the one the table was
-    ///   filled with.  Other than @ref pow2::hash, this is for testing.
+    ///   filled with.  Other than @ref htable::hash, this is for testing.
     /// @throw BlockFileError if @p root is not a hash table.
-    HashTable(Pow2BlockFile& file, Pow2Addr root, HashFunction hash_fn = &pow2::hash);
+    HashTable(Pow2BlockFile& file, Pow2Addr root, HashFunction hash_fn = &htable::hash);
 
     Pow2Addr root() const       { return m_root; }
     uint64_t size() const       { return table().count; }
@@ -794,4 +794,4 @@ void HashTable::Iterator::settle() {
     }
 }
 
-} // namespace nodel::htable::pow2
+} // namespace nodel::htable

@@ -23,20 +23,20 @@ struct Options
     std::string ext = ".htbl";
 
     /// The hash table page size, in bytes, of new files (see
-    /// pow2::HashTable::valid_page_size).  Existing files keep their own.
+    /// HashTable::valid_page_size).  Existing files keep their own.
     uint64_t page_size = default_page_size;
 };
 
 namespace detail {
 
 /// @throw std::invalid_argument if @p page_size is not a valid page size
-///   (see pow2::HashTable::valid_page_size).
+///   (see HashTable::valid_page_size).
 inline
 void check_page_size(uint64_t page_size) {
-    if (!pow2::HashTable::valid_page_size(page_size))
+    if (!HashTable::valid_page_size(page_size))
         throw std::invalid_argument("hash table page_size must be a power of two from " +
-                                    std::to_string(pow2::HashTable::min_page_size) + " to " +
-                                    std::to_string(pow2::HashTable::max_page_size) + ", not " +
+                                    std::to_string(HashTable::min_page_size) + " to " +
+                                    std::to_string(HashTable::max_page_size) + ", not " +
                                     std::to_string(page_size));
 }
 
@@ -58,7 +58,7 @@ DataSource* new_db(uint64_t page_size, DataSource::Origin origin, const Options&
 /// @c htable://?path=data.htbl&page_size=4096, or @p default_page_size.
 /// - An existing file keeps its own page size.
 /// @throw std::invalid_argument if the query parameter is not a valid page
-///   size (see pow2::HashTable::valid_page_size).
+///   size (see HashTable::valid_page_size).
 /////////////////////////////////////////////////////////////////////////////
 inline
 uint64_t page_size_of(const URI& uri, uint64_t default_page_size) {

@@ -2,7 +2,7 @@
 /// @b License: @n Apache License v2.0
 /// @copyright Robert Dunnagan
 #include <gtest/gtest.h>
-#include <nodel/htable/hashtable.hxx>
+#include <nodel/htable/HashMap.hxx>
 #include <nodel/parser/json.hxx>
 
 #include <cmath>
@@ -261,7 +261,7 @@ class HashMapTest : public ::testing::Test
     }
 
     std::filesystem::path path;
-    BlockFile<> file;
+    Pow2BlockFile file;
 };
 
 TEST_F(HashMapTest, StringToInt) {
@@ -277,7 +277,7 @@ TEST_F(HashMapTest, StringToInt) {
     EXPECT_TRUE(map.contains("two"));
     EXPECT_TRUE(map.remove("two"));
     EXPECT_FALSE(map.contains("two"));
-    map.clear();
+    EXPECT_TRUE(map.remove("one"));
     EXPECT_TRUE(map.empty());
 }
 
@@ -324,7 +324,7 @@ TEST_F(HashMapTest, PersistsAcrossReopen) {
 }
 
 TEST_F(HashMapTest, WidthsShareKeys) {
-    auto root = HashTable<>::create(file);
+    auto root = HashTable::create(file);
     HashMap<int32_t, std::string> narrow{file, root};
     HashMap<int64_t, std::string> wide{file, root};
     narrow.put(5, "five");
@@ -337,7 +337,7 @@ TEST_F(HashMapTest, WidthsShareKeys) {
 }
 
 TEST_F(HashMapTest, WrongValueTypeThrows) {
-    auto root = HashTable<>::create(file);
+    auto root = HashTable::create(file);
     HashMap<std::string, std::string> strings{file, root};
     HashMap<std::string, int64_t> ints{file, root};
     strings.put("k", "not an integer");
@@ -346,14 +346,14 @@ TEST_F(HashMapTest, WrongValueTypeThrows) {
 }
 
 TEST_F(HashMapTest, MixedKeyTypesInOneTable) {
-    HashTable table{file, HashTable<>::create(file)};
-    HashMap<int64_t, std::string> by_int{table};
-    HashMap<std::string, std::string> by_string{table};
-    HashMap<bool, std::string> by_bool{table};
+    auto root = HashTable::create(file);
+    HashMap<int64_t, std::string> by_int{file, root};
+    HashMap<std::string, std::string> by_string{file, root};
+    HashMap<bool, std::string> by_bool{file, root};
     by_int.put(1, "int");
     by_string.put(std::string(8, '\0'), "string");  // same bytes as the integer 0, different type
     by_bool.put(true, "bool");
-    EXPECT_EQ(table.size(), 3u);
+    EXPECT_EQ(by_int.size(), 3u);
     EXPECT_EQ(by_int.get(1), "int");
     EXPECT_EQ(by_bool.get(true), "bool");
     EXPECT_EQ(by_int.get(0), std::nullopt);
@@ -376,7 +376,7 @@ TEST_F(HashMapTest, RawEntries) {
     HashMap<Entry, Entry> map{file, HashMap<Entry, Entry>::create(file)};
     map.put({200, "k"}, {201, "v"});
     EXPECT_EQ(map.get({200, "k"})->type, 201);
-    HashMap<int, int> ints{map.table()};
+    HashMap<int, int> ints{file, map.root()};
     ints.put(1, 2);
     EXPECT_EQ(map.size(), 2u);
 }
@@ -541,6 +541,6 @@ TEST_F(HashMapTest, KeyToObject) {
         map.put(Key{std::to_string(i)}, nodel::json::parse("{\"i\": " + std::to_string(i) + "}"));
     EXPECT_EQ(map.get(Key{"777"})->get("i"_key), 777);
 
-    HashMap<int64_t, std::string> ints{map.table()};
+    HashMap<int64_t, std::string> ints{file, map.root()};
     EXPECT_EQ(ints.get(1), "replaced");
 }

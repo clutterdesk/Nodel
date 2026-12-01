@@ -4,7 +4,7 @@
 
 #include <nodel/core/Object.hxx>
 #include <nodel/filesystem/Directory.hxx>
-#include <nodel/htable/pow2/HashMap.hxx>
+#include <nodel/htable/HashMap.hxx>
 
 #include <filesystem>
 #include <memory>
@@ -14,11 +14,11 @@
 namespace nodel::htable {
 
 /// The typed view of the hash table used by @ref DB.
-using ObjectMap = pow2::HashMap<Key, Object>;
+using ObjectMap = HashMap<Key, Object>;
 
 /// The page size, in bytes, of the hash table of a new DB file, unless
 /// configured.
-constexpr uint64_t default_page_size = pow2::HashTable::default_page_size;
+constexpr uint64_t default_page_size = HashTable::default_page_size;
 
 /////////////////////////////////////////////////////////////////////////////
 /// Shares one open Pow2BlockFile per path among the @ref DB instances that
