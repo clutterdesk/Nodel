@@ -16,8 +16,9 @@ namespace nodel::htable {
 /// The typed view of the hash table used by @ref DB.
 using ObjectMap = pow2::HashMap<Key, Object>;
 
-/// The number of hash entries of a new DB file, unless configured.
-constexpr uint64_t default_entry_count = 1024;
+/// The page size, in bytes, of the hash table of a new DB file, unless
+/// configured.
+constexpr uint64_t default_page_size = pow2::HashTable::default_page_size;
 
 /////////////////////////////////////////////////////////////////////////////
 /// Shares one open Pow2BlockFile per path among the @ref DB instances that
@@ -28,8 +29,8 @@ constexpr uint64_t default_entry_count = 1024;
 /// - A file that does not exist, or is empty, is created holding an empty
 ///   hash table, atomically.  An existing file with no root block is given an
 ///   empty hash table as its root, in place.
-/// - The number of hash entries of a created table is fixed when it is
-///   created.  An existing table keeps its own.
+/// - The page size of a created table is fixed when it is created.  An
+///   existing table keeps its own.
 /// - The class is not synchronized.
 /////////////////////////////////////////////////////////////////////////////
 class FileManager
@@ -40,8 +41,8 @@ class FileManager
 
     struct Entry
     {
-        Entry(const std::filesystem::path& path, uint64_t entry_count)
-          : path{create(path, entry_count)}, file{path}, map{file, root_of(file, entry_count)}, entry_count{entry_count} {}
+        Entry(const std::filesystem::path& path, uint64_t page_size)
+          : path{create(path, page_size)}, file{path}, map{file, root_of(file, page_size)}, page_size{page_size} {}
 
         /// Modifies the file atomically, using a swap file.
         /// - The file is copied to the swap file, which is cloned rather than
@@ -67,7 +68,7 @@ class FileManager
         std::filesystem::path path;
         File     file;
         Map      map;
-        uint64_t entry_count;  ///< Hash entries of a table created in place.
+        uint64_t page_size;  ///< Page size of a table created in place.
         size_t   ref_count = 1;
 
       private:
@@ -78,21 +79,21 @@ class FileManager
         }
 
         /// Creates the file at @p path holding an empty hash table with
-        /// @p entry_count hash entries, if it does not exist or is empty.
+        /// pages of @p page_size bytes, if it does not exist or is empty.
         /// @return @p path.
-        static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t entry_count);
+        static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t page_size);
 
         /// Returns the root block of @p file, creating an empty table with
-        /// @p entry_count hash entries if the file has none.
-        static Pow2Addr root_of(File& file, uint64_t entry_count) {
+        /// pages of @p page_size bytes if the file has none.
+        static Pow2Addr root_of(File& file, uint64_t page_size) {
             if (file.root().is_null())
-                file.set_root(Map::create(file, entry_count));
+                file.set_root(Map::create(file, page_size));
             return file.root();
         }
 
         void reopen() {
             file.open(path);
-            map = Map{file, root_of(file, entry_count)};
+            map = Map{file, root_of(file, page_size)};
         }
     };
 
@@ -102,10 +103,10 @@ class FileManager
     }
 
     /// Opens, or creates, the file at @p path, and returns its shared entry.
-    /// - A new table has @p entry_count hash entries.  This is ignored if
+    /// - A new table has pages of @p page_size bytes.  This is ignored if
     ///   the file is already open, or holds a table.
     /// @throw BlockFileError if the file is not a valid hash table file.
-    Entry* open(const std::filesystem::path& path, uint64_t entry_count = default_entry_count);
+    Entry* open(const std::filesystem::path& path, uint64_t page_size = default_page_size);
 
     /// Releases an entry returned by @ref open, closing the file when it is
     /// no longer used.
@@ -120,7 +121,7 @@ class FileManager
 };
 
 inline
-const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t entry_count) {
+const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size) {
     std::error_code ec;
     if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0)
         return path;
@@ -132,7 +133,7 @@ const std::filesystem::path& FileManager::Entry::create(const std::filesystem::p
     try {
         {
             File file{swap};
-            file.set_root(Map::create(file, entry_count));
+            file.set_root(Map::create(file, page_size));
             file.sync();
         }
         std::filesystem::rename(swap, path);
@@ -173,13 +174,13 @@ void FileManager::Entry::update(Func&& func, bool sync) {
 }
 
 inline
-FileManager::Entry* FileManager::open(const std::filesystem::path& path, uint64_t entry_count) {
+FileManager::Entry* FileManager::open(const std::filesystem::path& path, uint64_t page_size) {
     auto key = key_of(path);
     if (auto it = m_entries.find(key); it != m_entries.end()) {
         ++it->second->ref_count;
         return it->second.get();
     }
-    auto p_entry = std::make_unique<Entry>(path, entry_count);
+    auto p_entry = std::make_unique<Entry>(path, page_size);
     auto p_raw = p_entry.get();
     m_entries.emplace(std::move(key), std::move(p_entry));
     return p_raw;
@@ -212,13 +213,14 @@ void FileManager::close(Entry* p_entry) {
 /// - A save is atomic across a process crash.  It is atomic across an
 ///   operating system crash or power loss only if it is durable, which is
 ///   requested with @ref set_sync, or the @c sync option of Object::save.
-/// - Iteration is in hash entry order, not key order, and iteration over a
+/// - Iteration is in hash table page order, not key order, and iteration over a
 ///   Slice scans the whole table.
 /// - Keys use the canonical Key encoding (see codec.hxx), so keys that
 ///   compare equal are the same key: true, 1 and 1.0 are one key, and a bool
 ///   key is read back as an Int.
-/// - A new file is created with a fixed number of hash entries, set with
-///   @ref set_entry_count.  An existing file keeps its own.
+/// - The hash table grows as keys are added.  A new file is created with
+///   the page size set with @ref set_page_size.  An existing file keeps
+///   its own.
 /////////////////////////////////////////////////////////////////////////////
 class DB : public nodel::DataSource
 {
@@ -242,14 +244,14 @@ class DB : public nodel::DataSource
     ///   @c sync=true to Object::save.
     void set_sync(bool sync) { m_sync = sync; }
 
-    /// The number of hash entries of the table, if the file is created by
+    /// The page size, in bytes, of the table, if the file is created by
     /// this DB.  It must be set before the file is opened.
-    void set_entry_count(uint64_t entry_count) { m_entry_count = entry_count; }
+    void set_page_size(uint64_t page_size) { m_page_size = page_size; }
 
     DataSource* new_instance(const Object& target, Origin origin) const override {
         auto p_ds = new DB(std::filesystem::path{}, origin);
         p_ds->m_sync = m_sync;
-        p_ds->m_entry_count = m_entry_count;
+        p_ds->m_page_size = m_page_size;
         return p_ds;
     }
 
@@ -328,7 +330,7 @@ class DB : public nodel::DataSource
     ItemList m_updates;
     bool m_update_all = false;
     bool m_sync = false;
-    uint64_t m_entry_count = default_entry_count;
+    uint64_t m_page_size = default_page_size;
 };
 
 
@@ -359,7 +361,7 @@ bool DB::open(const Object& target) {
         return false;
     }
     try {
-        mp_entry = Manager::get_instance().open(path, m_entry_count);
+        mp_entry = Manager::get_instance().open(path, m_page_size);
     } catch (const std::exception& e) {
         report_read_error(e.what());
         return false;

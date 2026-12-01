@@ -31,7 +31,7 @@ template <class Func>
 void with_map(Func&& func) {
     Pow2BlockFile file{test_path};
     if (file.root().is_null())
-        file.set_root(ObjectMap::create(file, htable::default_entry_count));
+        file.set_root(ObjectMap::create(file, htable::default_page_size));
     ObjectMap map{file, file.root()};
     func(map);
 }
@@ -345,15 +345,15 @@ TEST(HTableDB, FilesystemIntegration) {
     EXPECT_EQ(test_data.get("test.htbl"_key).get("tea"_key), "tea");
 }
 
-// Number of hash entries
+// Page size
 
-/// The number of hash entries of the table in the test file.
-uint64_t file_entry_count() {
+/// The page size of the table in the test file.
+uint64_t file_page_size() {
     Pow2BlockFile file{test_path};
-    return ObjectMap{file, file.root()}.table().entry_count();
+    return ObjectMap{file, file.root()}.table().page_size();
 }
 
-TEST(HTableDB, EntryCount) {
+TEST(HTableDB, PageSize) {
     delete_db();
     Finally finally{ []() { delete_db(); } };
 
@@ -362,66 +362,70 @@ TEST(HTableDB, EntryCount) {
         db.set("x"_key, 1);
         db.save();
     }
-    EXPECT_EQ(file_entry_count(), htable::default_entry_count);
+    EXPECT_EQ(file_page_size(), htable::default_page_size);
     delete_db();
 
     {
         auto p_db = new DB(DataSource::Origin::SOURCE);
-        p_db->set_entry_count(7);
+        p_db->set_page_size(512);
         Object db = p_db;
         p_db->configure(URI{String{"htable://?perm=rw&path="} + test_path});
         db.set("x"_key, 1);
         db.save();
     }
-    EXPECT_EQ(file_entry_count(), 7u);
+    EXPECT_EQ(file_page_size(), 512u);
     Object db = new DB(test_path, DataSource::Origin::SOURCE);
     EXPECT_EQ(db.get("x"_key), 1);
 }
 
-TEST(HTableDB, ConfigureEntryCount) {
+TEST(HTableDB, ConfigurePageSize) {
     delete_db();
     Finally finally{ []() { delete_db(); nodel::htable::configure(); } };
 
     nodel::htable::Options options;
-    options.entry_count = 37;
+    options.page_size = 8192;
     nodel::htable::configure(options);
     {
         Object db = nodel::bind(String{"htable://?perm=rw&path="} + test_path, "{'x': 1}"_json);
         EXPECT_NE(db.data_source<DB>(), nullptr);
         db.save();
     }
-    EXPECT_EQ(file_entry_count(), 37u);
+    EXPECT_EQ(file_page_size(), 8192u);
     Object db = new DB(test_path, DataSource::Origin::SOURCE);
     EXPECT_EQ(db.get("x"_key), 1);
 
-    options.entry_count = 0;
+    options.page_size = 0;
+    EXPECT_THROW(nodel::htable::configure(options), std::invalid_argument);
+    options.page_size = 1000;
     EXPECT_THROW(nodel::htable::configure(options), std::invalid_argument);
 }
 
-TEST(HTableDB, UriEntryCount) {
+TEST(HTableDB, UriPageSize) {
     delete_db();
     Finally finally{ []() { delete_db(); } };
     nodel::htable::configure();
 
     auto uri = String{"htable://?perm=rw&path="} + test_path;
     {
-        Object db = nodel::bind(uri + "&entry_count=5", "{'x': 1, 'y': 2, 'z': 3}"_json);
+        Object db = nodel::bind(uri + "&page_size=1024", "{'x': 1, 'y': 2, 'z': 3}"_json);
         db.save();
     }
-    EXPECT_EQ(file_entry_count(), 5u);
+    EXPECT_EQ(file_page_size(), 1024u);
 
-    // an existing file keeps its own number of entries
+    // an existing file keeps its own page size
     {
-        Object db = nodel::bind(uri + "&entry_count=99");
+        Object db = nodel::bind(uri + "&page_size=65536");
         EXPECT_EQ(db.get("x"_key), 1);
         db.set("w"_key, 0);
         db.save();
     }
-    EXPECT_EQ(file_entry_count(), 5u);
+    EXPECT_EQ(file_page_size(), 1024u);
 
-    EXPECT_THROW(nodel::bind(uri + "&entry_count=0"), std::invalid_argument);
-    EXPECT_THROW(nodel::bind(uri + "&entry_count=-1"), std::invalid_argument);
-    EXPECT_THROW(nodel::bind(uri + "&entry_count=four"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&page_size=0"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&page_size=-1"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&page_size=four"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&page_size=1000"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&page_size=128"), std::invalid_argument);
 }
 
 } // end namespace

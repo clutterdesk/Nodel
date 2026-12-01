@@ -62,44 +62,44 @@ class TestHTable(unittest.TestCase):
         wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
         self.assertEqual(wd['test.htbl']['tea'], 'FTGFOP')
 
-    def file_entry_count(self):
-        """The number of hash entries of the table in the file."""
+    def file_page_size(self):
+        """The page size of the table in the file."""
         with open(self.path, 'rb') as f:
             # Pow2FileHeader: magic[8], version, root_exponent, reserved[3], root
             f.seek(64 + 8)
             root, = struct.unpack('=Q', f.read(8))
-            # TableHeader: magic, version, entry_count, count
+            # TableHeader: magic, version, global_depth, page_exponent, ...
             f.seek(root)
-            magic, _, entry_count = struct.unpack('=IIQ', f.read(16))
+            magic, _, _, page_exponent = struct.unpack('=IIBB', f.read(10))
         self.assertEqual(magic, 0x32504854)
-        return entry_count
+        return 1 << page_exponent
 
-    def test_default_entry_count(self):
+    def test_default_page_size(self):
         db = nd.bind(self.uri('rw'))
         db['tea'] = 'FTGFOP'
         nd.save(db)
-        self.assertEqual(self.file_entry_count(), 1024)
+        self.assertEqual(self.file_page_size(), 4096)
 
-    def test_entry_count(self):
-        db = nd.bind(self.uri('rw') + '&entry_count=3')
-        for i in range(20):
+    def test_page_size(self):
+        db = nd.bind(self.uri('rw') + '&page_size=512')
+        for i in range(200):
             db[i] = str(i)
         nd.save(db)
         del db
-        self.assertEqual(self.file_entry_count(), 3)
+        self.assertEqual(self.file_page_size(), 512)
 
-        # an existing file keeps its own number of entries
-        db = nd.bind(self.uri('rw') + '&entry_count=50')
-        self.assertEqual(set(nd.iter_keys(db)), set(range(20)))
+        # an existing file keeps its own page size
+        db = nd.bind(self.uri('rw') + '&page_size=8192')
+        self.assertEqual(set(nd.iter_keys(db)), set(range(200)))
         db['tea'] = 'FTGFOP'
         nd.save(db)
-        self.assertEqual(self.file_entry_count(), 3)
+        self.assertEqual(self.file_page_size(), 512)
 
-    def test_invalid_entry_count(self):
-        for value in ('0', '-1', 'four'):
-            with self.subTest(entry_count=value):
+    def test_invalid_page_size(self):
+        for value in ('0', '-1', 'four', '1000', '128'):
+            with self.subTest(page_size=value):
                 with self.assertRaises(RuntimeError):
-                    nd.bind(self.uri('rw') + f'&entry_count={value}')
+                    nd.bind(self.uri('rw') + f'&page_size={value}')
 
     def test_large_value(self):
         db = nd.bind(self.uri('rw'))

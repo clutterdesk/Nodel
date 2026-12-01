@@ -82,10 +82,10 @@ class HashMap
         HashTable::Iterator m_it;
     };
 
-    /// Creates an empty map in @p file with @p entry_count hash entries,
+    /// Creates an empty map in @p file with pages of @p page_size bytes,
     /// and returns the address of its root block.
-    static Pow2Addr create(Pow2BlockFile& file, uint64_t entry_count) {
-        return HashTable::create(file, entry_count);
+    static Pow2Addr create(Pow2BlockFile& file, uint64_t page_size = HashTable::default_page_size) {
+        return HashTable::create(file, page_size);
     }
 
     HashMap(Pow2BlockFile& file, Pow2Addr root) : mp_file{&file}, m_table{file, root} {}
