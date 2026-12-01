@@ -46,7 +46,7 @@ cond_libs = [
     ('zstd', 1),
     ('cpptrace', 1),
     ('fmt', 1),
-    ('ziplib', 1),
+    (os.environ.get('NODEL_PYEXT_ZLIB', 'z'), 1),
     ('rocksdb', nodel_rocksdb)
 ]
 

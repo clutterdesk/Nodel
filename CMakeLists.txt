@@ -94,42 +94,41 @@ if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 endif()
 
 #----------------------------------------------------------------------------
-# Dependency: ZipLib (LOCAL, statically linked)
+# Dependency: zlib (system, if found; otherwise fetched and statically linked)
 #----------------------------------------------------------------------------
-set(ZIPLIB_DIR ${Nodel_SOURCE_DIR}/deps/ziplib/Source/ZipLib)
-
-file(GLOB ZIPLIB_SRC
-    ${ZIPLIB_DIR}/*.cpp
-    ${ZIPLIB_DIR}/detail/*.cpp
-    ${ZIPLIB_DIR}/extlibs/zlib/*.c
-    ${ZIPLIB_DIR}/extlibs/bzip2/*.c
-)
-
-if (WIN32)
-    # Same lzma sources as extlibs/lzma/lzma.vcxproj (Win32 threads)
-    foreach(src 7zAlloc 7zBuf 7zBuf2 7zCrc 7zCrcOpt 7zDec 7zFile 7zIn 7zStream Alloc Bcj2 Bra Bra86
-                BraIA64 CpuArch Delta LzFind LzFindMt Lzma2Dec Lzma2Enc Lzma86Dec Lzma86Enc LzmaDec
-                LzmaEnc LzmaLib MtCoder Ppmd7 Ppmd7Dec Ppmd7Enc Sha256 Threads Xz XzCrc64 XzDec XzEnc XzIn)
-        list(APPEND ZIPLIB_SRC ${ZIPLIB_DIR}/extlibs/lzma/${src}.c)
-    endforeach()
-else()
-    file(GLOB ZIPLIB_SRC_LZMA ${ZIPLIB_DIR}/extlibs/lzma/unix/*.c)
-    list(APPEND ZIPLIB_SRC ${ZIPLIB_SRC_LZMA})
+if (NOT CMAKE_CROSSCOMPILING)
+    find_package(ZLIB)
 endif()
 
-add_library(nodel_ziplib STATIC ${ZIPLIB_SRC})
-set_target_properties(nodel_ziplib PROPERTIES
-    OUTPUT_NAME ziplib
-    CXX_STANDARD 11
-    POSITION_INDEPENDENT_CODE ON)
-target_include_directories(nodel_ziplib PUBLIC ${Nodel_SOURCE_DIR}/deps/ziplib/Source)
-if (MSVC)
-    target_compile_definitions(nodel_ziplib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
-    target_compile_options(nodel_ziplib PRIVATE /w)
-    # CpuArch.c relies on MSVC's built-in __cpuid; clang-cl needs the declaration
-    set_source_files_properties(${ZIPLIB_DIR}/extlibs/lzma/CpuArch.c PROPERTIES COMPILE_OPTIONS "/FIintrin.h")
+if (ZLIB_FOUND)
+    message(STATUS "zlib: using system zlib ${ZLIB_VERSION_STRING}")
+    add_library(nodel_zlib INTERFACE)
+    target_link_libraries(nodel_zlib INTERFACE ZLIB::ZLIB)
+    set(NODEL_ZLIB_INCLUDE ${ZLIB_INCLUDE_DIRS})
+    set(NODEL_ZLIB_LIB_PATH "")
+    set(NODEL_ZLIB_LIB_NAME z)
+    set(NODEL_ZLIB_DEPENDS "")
 else()
-    target_compile_options(nodel_ziplib PRIVATE $<$<COMPILE_LANGUAGE:C>:-Wno-enum-conversion>)
+    message(STATUS "zlib: system zlib not found, fetching it")
+    set(ZLIB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      zlib
+      GIT_REPOSITORY https://github.com/madler/zlib.git
+      GIT_TAG        v1.3.1
+    )
+    FetchContent_MakeAvailable(zlib)
+    # only the static library is used
+    set_target_properties(zlib PROPERTIES EXCLUDE_FROM_ALL ON)
+    set_target_properties(zlibstatic PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+    # zconf.h is generated in the binary directory
+    add_library(nodel_zlib INTERFACE)
+    target_include_directories(nodel_zlib INTERFACE ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
+    target_link_libraries(nodel_zlib INTERFACE zlibstatic)
+    set(NODEL_ZLIB_INCLUDE ${zlib_SOURCE_DIR} ${zlib_BINARY_DIR})
+    set(NODEL_ZLIB_LIB_PATH $<TARGET_FILE_DIR:zlibstatic>)
+    set(NODEL_ZLIB_LIB_NAME $<TARGET_FILE_BASE_NAME:zlibstatic>)
+    set(NODEL_ZLIB_DEPENDS zlibstatic)
 endif()
 
 #----------------------------------------------------------------------------
@@ -211,7 +210,7 @@ target_include_directories(nodel_test PRIVATE
 )
 
 target_link_libraries(nodel_test PRIVATE
-    nodel_ziplib
+    nodel_zlib
     cpptrace::cpptrace
     fmt::fmt
     gtest
@@ -284,7 +283,7 @@ if (CMAKE_CROSSCOMPILING AND WIN32)
         ${tsl-ordered-map_SOURCE_DIR}/include
     )
     target_link_libraries(nodel_pyext PRIVATE
-        nodel_ziplib
+        nodel_zlib
         cpptrace::cpptrace
         fmt::fmt
         nodel_win_python
@@ -324,7 +323,7 @@ else()
 
     set(NODEL_PYEXT_INCLUDE
         ${Nodel_SOURCE_DIR}
-        ${Nodel_SOURCE_DIR}/deps/ziplib/Source
+        ${NODEL_ZLIB_INCLUDE}
         ${cpptrace_SOURCE_DIR}/include
         ${fmtlib_SOURCE_DIR}/include
         ${tsl-ordered-map_SOURCE_DIR}/include
@@ -333,7 +332,7 @@ else()
     set(NODEL_PYEXT_LIB_PATH
         ${Nodel_SOURCE_DIR}/build/_deps/cpptrace-build
         ${Nodel_SOURCE_DIR}/build/_deps/fmtlib-build
-        $<TARGET_FILE_DIR:nodel_ziplib>
+        ${NODEL_ZLIB_LIB_PATH}
     )
 
     if(NOT WIN32)
@@ -357,7 +356,7 @@ else()
 
     add_custom_target(
         pyext ALL
-        DEPENDS nodel_test nodel_ziplib
+        DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS}
                 ${CMAKE_SOURCE_DIR}/pyext/setup.py
                 ${CMAKE_SOURCE_DIR}/pyext/setup.cfg
         COMMAND ${Python3_EXECUTABLE} -m venv ${CMAKE_BINARY_DIR}/venv
@@ -366,6 +365,7 @@ else()
             NODEL_PYEXT_INCLUDE="${NODEL_PYEXT_INCLUDE}"
             NODEL_PYEXT_LIB_PATH="${NODEL_PYEXT_LIB_PATH}"
             NODEL_PYEXT_ROCKSDB_FOUND="${rocksdb_FOUND}"
+            NODEL_PYEXT_ZLIB="${NODEL_ZLIB_LIB_NAME}"
             ${NODEL_VENV_PYTHON} -m build
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/pyext/
         COMMENT "Building Python C-API extension"

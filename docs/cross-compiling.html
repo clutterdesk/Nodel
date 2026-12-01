@@ -115,14 +115,13 @@ You only need to run it once, or again to update the SDK; the build itself doesn
   <tr><th>File</th><th>Role</th></tr>
   <tr><td><code>cmake/toolchains/windows-clang-cl.cmake</code></td><td>Finds the tools, sets the Windows target, and points the compiler and linker at the MSVC headers and libraries in <code>~/.xwin</code>.</td></tr>
   <tr><td><code>CMakePresets.json</code></td><td>The <code>windows-x64</code> preset: Ninja, Release, output in <code>build-win64/</code>, builds <code>nodel_test</code>.</td></tr>
-  <tr><td><code>CMakeLists.txt</code></td><td>Builds ZipLib as a CMake library, guards platform-specific flags, and skips host-only parts when cross-compiling.</td></tr>
-  <tr><td><code>deps/ziplib/</code></td><td>Vendored ZipLib sources, compiled by CMake.</td></tr>
+  <tr><td><code>CMakeLists.txt</code></td><td>Guards platform-specific flags, and skips host-only parts when cross-compiling.</td></tr>
 </table>
 </div>
 
 <h3>Fetched by CMake at configure time</h3>
 <p>
-cpptrace, fmt, tsl-ordered-map and googletest are cloned from GitHub into <code>build-win64/_deps/</code>
+cpptrace, fmt, tsl-ordered-map, googletest and zlib are cloned from GitHub into <code>build-win64/_deps/</code>
 at the versions pinned in <code>CMakeLists.txt</code>, just as in the native build. Configuring needs network access.
 </p>
 
@@ -151,13 +150,12 @@ at the versions pinned in <code>CMakeLists.txt</code>, just as in the native bui
 
 <h2>Adjustments in CMakeLists.txt</h2>
 <ul>
-  <li><strong>ZipLib</strong> is an <code>add_library(nodel_ziplib STATIC …)</code> target, not a call to its Makefile, which hardcoded clang and had no Windows target. On Windows it compiles the Win32 lzma sources (the list from <code>lzma.vcxproj</code>); elsewhere it uses <code>extlibs/lzma/unix</code>. It's pinned to C++11, matching the Makefile.</li>
+  <li><strong>zlib</strong> comes from the system when <code>find_package(ZLIB)</code> finds it. That search is skipped when cross-compiling, so the Windows build fetches zlib and links its static library (<code>zlibstatic</code>).</li>
   <li><strong>Threads</strong>: <code>Threads::Threads</code> replaces <code>-pthread</code>.</li>
   <li><strong>Warnings</strong>: <code>NODEL_WFLAGS</code> (GCC/Clang syntax) is only passed to compilers that aren't MSVC-style.</li>
   <li><strong>Host-only parts</strong>: RocksDB and the Python extension are skipped when <code>CMAKE_CROSSCOMPILING</code> is set, and Doxygen is optional.</li>
-  <li><strong>Third-party workarounds</strong> (vendored sources are left unmodified):
+  <li><strong>Third-party workarounds</strong> (third-party sources are left unmodified):
     <ul>
-      <li>lzma's <code>CpuArch.c</code> is compiled with <code>/FIintrin.h</code>, because it calls <code>__cpuid</code>, which MSVC treats as a built-in but clang-cl needs declared.</li>
       <li>googletest gets <code>-Wno-character-conversion</code> under clang-cl 21 or later. It builds with warnings-as-errors on MSVC, and that warning fires in <code>gtest-printers.h</code>.</li>
     </ul>
   </li>

@@ -3,7 +3,7 @@
 /// @copyright Robert Dunnagan
 #pragma once
 
-#include <ZipLib/extlibs/zlib/zlib.h>
+#include <zlib.h>
 
 #include <algorithm>
 #include <cstdint>
