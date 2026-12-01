@@ -31,7 +31,8 @@
 ///                       value             the value block's FilePtr, with
 ///                                         bit (exponent - 1) set
 ///                       key               key_offset (25 bits), key_size
-///                                         (24 bits), key_type (8 bits)
+///                                         (24 bits), key_type (8 bits),
+///                                         tag (7 bits)
 ///                     ...free space...
 ///                     key heap            growing down from the end of the page:
 ///                                         the key bytes, or for a key too large
@@ -40,6 +41,8 @@
 /// @endcode
 ///
 /// - Slots hold no hash: it is recomputed from the key when a page splits.
+///   Instead, a slot's tag holds the top 7 bits of the hash, so a lookup
+///   compares the key bytes of only about 1 in 128 non-matching slots.
 /// - A block starts at a multiple of its size, so the low bits of its
 ///   FilePtr are zero, and the lowest set bit of a slot's value word gives
 ///   the exponent.
@@ -102,7 +105,7 @@ using HashFunction = uint64_t (*)(const Entry&);
 struct TableHeader
 {
     static constexpr uint32_t magic_value     = 0x32504854;  // "THP2" little-endian
-    static constexpr uint32_t current_version = 2;
+    static constexpr uint32_t current_version = 3;
 
     uint32_t magic;
     uint32_t version;
@@ -137,13 +140,25 @@ struct Slot
     static constexpr unsigned offset_bits   = 25;
     static constexpr unsigned size_bits     = 24;
     static constexpr unsigned type_shift    = offset_bits + size_bits;
+    static constexpr unsigned tag_shift     = type_shift + 8;
 
     uint64_t value;  ///< The value block, owned by the caller (see @ref encode).
-    uint64_t key;    ///< key_offset, key_size and key_type; the top 7 bits are zero.
+    uint64_t key;    ///< key_offset, key_size, key_type and tag.
 
-    static Slot make(Pow2Addr value, uint32_t key_offset, uint32_t key_size, EntryType key_type) {
-        return {encode(value), key_offset | uint64_t{key_size} << offset_bits | uint64_t{key_type} << type_shift};
+    static Slot make(Pow2Addr value, uint32_t key_offset, uint32_t key_size, EntryType key_type, uint64_t hash) {
+        return {encode(value), key_offset | uint64_t{key_size} << offset_bits | uint64_t{key_type} << type_shift |
+                               tag_of(hash) << tag_shift};
     }
+
+    /// The tag of a key with hash @p hash: its top 7 bits.
+    static uint64_t tag_of(uint64_t hash) { return hash >> tag_shift; }
+
+    /// The key word bits that must match for a key of @p type, @p size and
+    /// hash @p hash (all but key_offset), and the mask that selects them.
+    static uint64_t identity(EntryType type, uint64_t size, uint64_t hash) {
+        return size << offset_bits | uint64_t{type} << type_shift | tag_of(hash) << tag_shift;
+    }
+    static constexpr uint64_t identity_mask = ~uint64_t{0} << offset_bits;
 
     /// The value word of a valid, non-null block address.
     static uint64_t encode(Pow2Addr a) { return a.ptr | (a.size() >> 1); }
@@ -157,7 +172,7 @@ struct Slot
 
     uint32_t  key_offset() const { return (uint32_t)(key & mask(offset_bits)); }
     uint32_t  key_size() const   { return (uint32_t)((key >> offset_bits) & mask(size_bits)); }
-    EntryType key_type() const   { return (EntryType)(key >> type_shift); }
+    EntryType key_type() const   { return (EntryType)((key >> type_shift) & mask(8)); }
 
     void set_key_offset(uint32_t offset) { key = (key & ~mask(offset_bits)) | offset; }
 
@@ -432,13 +447,14 @@ Pow2Addr HashTable::value_of(FilePtr p, uint32_t slot) const {
 
 inline
 HashTable::Location HashTable::find(uint64_t h, const Entry& key) const {
+    if (key.data.size() > max_key_size) return {};
+    auto id = Slot::identity(key.type, key.data.size(), h);
     FilePtr prev = null_fptr;
     for (FilePtr p = directory()[h & (directory_size() - 1)]; p != null_fptr; prev = p, p = page(p).overflow) {
         auto  n = page(p).slot_count;
         auto* s = slots(p);
         for (uint32_t i = 0; i < n; ++i) {
-            if (s[i].key_type() == key.type && s[i].key_size() == key.data.size() &&
-                key_of(p, i).data == key.data)
+            if ((s[i].key & Slot::identity_mask) == id && key_of(p, i).data == key.data)
                 return {prev, p, i};
         }
     }
@@ -571,7 +587,7 @@ bool HashTable::append(FilePtr p, const Record& r) {
     auto bytes = reinterpret_cast<char*>(&hdr) + hdr.heap_start;
     if (r.external)          std::memcpy(bytes, &r.key_block, sizeof(FilePtr));
     else if (r.key_size > 0) std::memcpy(bytes, r.key_data.data(), r.key_size);
-    slots(p)[hdr.slot_count++] = Slot::make(r.value, hdr.heap_start, r.key_size, r.key_type);
+    slots(p)[hdr.slot_count++] = Slot::make(r.value, hdr.heap_start, r.key_size, r.key_type, r.hash);
     return true;
 }
 
