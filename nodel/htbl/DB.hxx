@@ -42,8 +42,8 @@ class FileManager
 
     struct Entry
     {
-        Entry(const std::filesystem::path& path, uint64_t page_size)
-          : path{create(path, page_size)}, file{path}, map{file, root_of(file)} {}
+        Entry(const std::filesystem::path& path, uint64_t page_size, double auto_defrag_ratio)
+          : path{create(path, page_size, auto_defrag_ratio)}, file{path}, map{file, root_of(file)} {}
 
         /// Modifies the file atomically, using a swap file (see
         /// @ref Pow2BlockFile::swap_save).
@@ -70,8 +70,14 @@ class FileManager
         /// Creates the file at @p path holding an empty hash table with
         /// pages of @p page_size bytes, if it does not exist, is empty, or
         /// has no root block.
+        /// - An existing table is defragmented (see
+        ///   Pow2BlockFile::defragment) if @p auto_defrag_ratio is greater
+        ///   than 0, its fragmentation is greater than
+        ///   @p auto_defrag_ratio, and it has been modified since it was
+        ///   last defragmented (see Pow2BlockFile::is_defragmented).
         /// @return @p path.
-        static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t page_size);
+        static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t page_size,
+                                                   double auto_defrag_ratio);
 
         static Pow2Addr root_of(File& file) {
             if (file.root().is_null())
@@ -93,8 +99,17 @@ class FileManager
     /// Opens, or creates, the file at @p path, and returns its shared entry.
     /// - A new table has pages of @p page_size bytes.  This is ignored if
     ///   the file is already open, or holds a table.
-    /// @throw BlockFileError if the file is not a valid hash table file.
-    Entry* open(const std::filesystem::path& path, uint64_t page_size = default_page_size);
+    /// - If @p auto_defrag_ratio is greater than 0, and the file is not
+    ///   already open, the file is defragmented before it is opened if its
+    ///   fragmentation (see Pow2BlockFile::fragmentation) is greater than
+    ///   @p auto_defrag_ratio, unless it has not been modified since it was
+    ///   last defragmented (see Pow2BlockFile::is_defragmented), as that
+    ///   would reclaim nothing.  A file that is already open is not
+    ///   defragmented, as it is shared.
+    /// @throw BlockFileError if the file is not a valid hash table file, or
+    ///   cannot be defragmented.
+    Entry* open(const std::filesystem::path& path, uint64_t page_size = default_page_size,
+                double auto_defrag_ratio = 0.0);
 
     /// Releases an entry returned by @ref open, closing the file when it is
     /// no longer used.
@@ -109,16 +124,29 @@ class FileManager
 };
 
 inline
-const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size) {
+const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size,
+                                                       double auto_defrag_ratio) {
     std::error_code ec;
     bool exists = std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0;
     if (ec)
         throw BlockFileError("stat failed: " + ec.message() + " (" + path.string() + ")");
 
     if (exists) {
-        File file{path};
-        if (!file.root().is_null())
+        bool defrag;
+        {
+            File file{path};
+            if (file.root().is_null())
+                defrag = false;
+            else if (auto_defrag_ratio > 0.0 && !file.is_defragmented() &&
+                     file.fragmentation() > auto_defrag_ratio)
+                defrag = true;
+            else
+                return path;
+        }
+        if (defrag) {
+            File{}.defragment(path);
             return path;
+        }
     }
 
     File::swap_save(path, exists, true, [page_size] (File& file) {
@@ -145,13 +173,14 @@ void FileManager::Entry::update(Func&& func, bool sync) {
 }
 
 inline
-FileManager::Entry* FileManager::open(const std::filesystem::path& path, uint64_t page_size) {
+FileManager::Entry* FileManager::open(const std::filesystem::path& path, uint64_t page_size,
+                                      double auto_defrag_ratio) {
     auto key = key_of(path);
     if (auto it = m_entries.find(key); it != m_entries.end()) {
         ++it->second->ref_count;
         return it->second.get();
     }
-    auto p_entry = std::make_unique<Entry>(path, page_size);
+    auto p_entry = std::make_unique<Entry>(path, page_size, auto_defrag_ratio);
     auto p_raw = p_entry.get();
     m_entries.emplace(std::move(key), std::move(p_entry));
     return p_raw;
@@ -193,6 +222,8 @@ void FileManager::close(Entry* p_entry) {
 /// - The hash table grows as keys are added.  A new file is created with
 ///   the page size set with @ref set_page_size.  An existing file keeps
 ///   its own.
+/// - Updates leave free blocks in the file, which may be reclaimed by
+///   defragmenting it when it is opened (see @ref set_auto_defrag_ratio).
 /////////////////////////////////////////////////////////////////////////////
 class DB : public nodel::DataSource
 {
@@ -220,10 +251,19 @@ class DB : public nodel::DataSource
     /// this DB.  It must be set before the file is opened.
     void set_page_size(uint64_t page_size) { m_page_size = page_size; }
 
+    /// If greater than 0, the file is defragmented just before it is opened
+    /// if its fragmentation is greater than @p ratio, and it has been
+    /// modified since it was last defragmented (see FileManager::open).  It must be set before the file is opened, and
+    /// has no effect if another DB already has the file open.
+    /// - Fragmentation is the fraction of the file in free blocks, from 0
+    ///   to 1 (see Pow2BlockFile::fragmentation).
+    void set_auto_defrag_ratio(double ratio) { m_auto_defrag_ratio = ratio; }
+
     DataSource* new_instance(const Object& target, Origin origin) const override {
         auto p_ds = new DB(std::filesystem::path{}, origin);
         p_ds->m_sync = m_sync;
         p_ds->m_page_size = m_page_size;
+        p_ds->m_auto_defrag_ratio = m_auto_defrag_ratio;
         return p_ds;
     }
 
@@ -303,6 +343,7 @@ class DB : public nodel::DataSource
     bool m_update_all = false;
     bool m_sync = false;
     uint64_t m_page_size = default_page_size;
+    double m_auto_defrag_ratio = 0.0;
 };
 
 
@@ -331,7 +372,7 @@ bool DB::open(const std::filesystem::path& path) {
         return false;
     }
     try {
-        mp_entry = Manager::get_instance().open(path, m_page_size);
+        mp_entry = Manager::get_instance().open(path, m_page_size, m_auto_defrag_ratio);
     } catch (const std::exception& e) {
         report_read_error(e.what());
         return false;

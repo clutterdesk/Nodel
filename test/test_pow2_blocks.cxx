@@ -677,3 +677,57 @@ TEST_F(Pow2BlockFileTest, DefragmentReplacesStaleSwapFile) {
     EXPECT_NO_THROW(f.validate());
     EXPECT_FALSE(f.root().is_null());
 }
+
+TEST_F(Pow2BlockFileTest, DefragmentedFlag) {
+    {
+        Pow2BlockFile f{path};
+        EXPECT_TRUE(f.is_defragmented());  // a new file
+    }
+    {
+        Pow2BlockFile f{path};
+        EXPECT_TRUE(f.is_defragmented());  // persisted
+        f.set_root(f.allocate(16).release());
+        auto freed = f.allocate(4096);
+        EXPECT_FALSE(f.is_defragmented());
+    }
+    {
+        Pow2BlockFile f{path};
+        EXPECT_FALSE(f.is_defragmented());  // the cleared flag was saved
+    }
+
+    Pow2BlockFile f;
+    f.defragment(path);
+    f.open(path);
+    EXPECT_TRUE(f.is_defragmented());
+
+    // Reading, and writing block data, leave the flag set.
+    std::memset(f.data(f.root()), 7, 16);
+    f.close();
+    f.open(path);
+    EXPECT_TRUE(f.is_defragmented());
+
+    // Any allocation clears it.
+    f.allocate(16).release();
+    EXPECT_FALSE(f.is_defragmented());
+    f.close();
+    f.open(path);
+    EXPECT_FALSE(f.is_defragmented());
+
+    EXPECT_THROW(Pow2BlockFile{}.is_defragmented(), BlockFileError);
+}
+
+TEST_F(Pow2BlockFileTest, DefragmentedFlagOfOldFile) {
+    {
+        Pow2BlockFile f{path};
+        f.set_root(f.allocate(16).release());
+    }
+    // A file written before the flag existed has a zero flags byte.
+    {
+        std::fstream file{path, std::ios::in | std::ios::out | std::ios::binary};
+        file.seekp(offsetof(Pow2FileHeader, flags));
+        file.put('\0');
+    }
+    Pow2BlockFile f{path};
+    EXPECT_FALSE(f.is_defragmented());
+    EXPECT_NO_THROW(f.validate());
+}

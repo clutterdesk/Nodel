@@ -15,7 +15,8 @@
 ///                       magic[8]          8 x 64-bit magic value
 ///                       version           format version
 ///                       root_exponent     size exponent of the root, or 0
-///                       reserved[3]       zero
+///                       flags             see Pow2FileHeader::flags
+///                       reserved[2]       zero
 ///                       root              application defined block, or null
 ///                       free_heads[60]    first free block of each size, or null
 ///                       free_tails[60]    last free block of each size, or null
@@ -105,10 +106,17 @@ struct Pow2FileHeader
     static constexpr uint32_t current_version = 1;
     static constexpr size_t   list_count      = 60;
 
+    /// Set in @ref flags if the file has not been modified since it was
+    /// created or defragmented (see Pow2BlockFile::is_defragmented).
+    static constexpr uint8_t defragmented_flag = 0x01;
+
     std::array<uint64_t, 8>          magic;
     uint32_t                         version;
     uint8_t                          root_exponent;  ///< Size exponent of the root block, or 0.
-    uint8_t                          reserved[3];
+    /// Bit flags.  Files written before the flags were added have none
+    /// set.
+    uint8_t                          flags;
+    uint8_t                          reserved[2];
     FilePtr                          root;           ///< Application defined block, or null.
     std::array<FilePtr, list_count>  free_heads;     ///< First free block of each size, or null.
     std::array<FilePtr, list_count>  free_tails;     ///< Last free block of each size, or null.
@@ -218,6 +226,7 @@ class Pow2FileState : public Pow2Sizes
     void defragment();
     double fragmentation() const;
     bool is_open() const { return m_storage.is_open(); }
+    bool is_defragmented() const { return (m_hdr.flags & Pow2FileHeader::defragmented_flag) != 0; }
 
     Pow2Addr allocate(uint64_t size);
     void     deallocate(Pow2Addr block);
@@ -246,7 +255,13 @@ class Pow2FileState : public Pow2Sizes
     }
 
     /// The file header, which is marked to be written back.
-    Pow2FileHeader& header() { m_hdr_dirty = true; return m_hdr; }
+    /// - Every modification of the header is made through this, so it
+    ///   clears the defragmented flag, which @ref defragment then sets.
+    Pow2FileHeader& header() {
+        m_hdr_dirty = true;
+        m_hdr.flags &= uint8_t(~Pow2FileHeader::defragmented_flag);
+        return m_hdr;
+    }
     void            flush_header();
 
     FilePtr read_next(FilePtr block) const          { FilePtr p; m_storage.read(block, &p, sizeof(p)); return p; }
@@ -422,6 +437,18 @@ class Pow2BlockFile : public Pow2Sizes
     /// in blocks that is in free blocks, from 0 (none free) to 1 (all free).
     /// See @ref detail::Pow2FileState::fragmentation.
     double fragmentation() const { return st().fragmentation(); }
+
+    /// True if the file has not been modified since it was created or
+    /// defragmented, so that defragmenting it would reclaim nothing.
+    /// - The flag is kept in the file header.  It is set in a new file, and
+    ///   by @ref defragment, and cleared by any change to the header:
+    ///   allocating or freeing a block, or setting the root.  The cleared
+    ///   flag reaches the file when the header is written, by @ref sync or
+    ///   @ref close.
+    /// - Writing to the data of a block does not clear it, as that cannot
+    ///   change the fragmentation.
+    /// - Files written before the flag was added read as not defragmented.
+    bool is_defragmented() const { return st().is_defragmented(); }
 
     /// Defragments the closed block file at @p path.  See the definition.
     void defragment(const std::filesystem::path& path);
@@ -671,6 +698,7 @@ void Pow2FileState::open(const std::filesystem::path& path) {
             m_hdr = Pow2FileHeader{};
             m_hdr.magic   = Pow2FileHeader::magic_value;
             m_hdr.version = Pow2FileHeader::current_version;
+            m_hdr.flags   = Pow2FileHeader::defragmented_flag;
             m_hdr_dirty = true;
             flush_header();
         } else {
@@ -809,6 +837,8 @@ void Pow2FileState::defragment() {
     hdr.free_counts.fill(0);
     for (auto block : free)
         push_free(block.ptr, block.ptr, 1, block.exponent);
+
+    hdr.flags |= Pow2FileHeader::defragmented_flag;
 }
 
 inline

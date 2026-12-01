@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <set>
@@ -457,16 +458,239 @@ TEST(HTableDB, UriPageSize) {
 }
 
 
-/// The string stored for entry @p index in the fragmentation test, of
-/// @p length bytes.
-std::string frag_value(size_t index, uint16_t length) {
-    return std::string(length, char('a' + index % 26));
+// Auto defragmentation
+
+/// Builds a fragmented test file: 100 small entries, then 1000 large
+/// entries which are removed, leaving free blocks at the end of the file.
+void build_fragmented_db() {
+    with_map([] (ObjectMap& map) {
+        for (int i = 0; i < 100; ++i)
+            map.put(Key{i}, Object{std::to_string(i)});
+        for (int i = 100; i < 1100; ++i)
+            map.put(Key{i}, Object{std::string(1000, 'x')});
+        for (int i = 100; i < 1100; ++i)
+            map.remove(Key{i});
+    });
 }
 
 /// Returns the fragmentation of the test file, which must not be open.
 double file_fragmentation() {
     Pow2BlockFile file{test_path};
     return file.fragmentation();
+}
+
+/// Expects the small entries written by build_fragmented_db.
+void expect_fragmented_db_data(const Object& db) {
+    for (int i = 0; i < 100; ++i)
+        EXPECT_EQ(db.get(i), std::to_string(i)) << "key " << i;
+    EXPECT_TRUE(db.get(100) == nil);
+}
+
+TEST(HTableDB, AutoDefragDisabledByDefault) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+    ASSERT_GT(file_fragmentation(), 0.5);
+
+    {
+        Object db = new DB(test_path, DataSource::Origin::SOURCE);
+        expect_fragmented_db_data(db);
+    }
+    EXPECT_EQ(std::filesystem::file_size(test_path), size);
+}
+
+TEST(HTableDB, AutoDefragAboveRatio) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+    auto fragmentation = file_fragmentation();
+
+    {
+        auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+        p_db->set_auto_defrag_ratio(fragmentation / 2);
+        Object db = p_db;
+        expect_fragmented_db_data(db);
+        EXPECT_LT(std::filesystem::file_size(test_path), size);
+    }
+    EXPECT_LT(file_fragmentation(), fragmentation);
+    EXPECT_FALSE(std::filesystem::exists(swap_path));
+
+    Object db = new DB(test_path, DataSource::Origin::SOURCE);
+    expect_fragmented_db_data(db);
+}
+
+TEST(HTableDB, AutoDefragAtOrBelowRatio) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+    auto fragmentation = file_fragmentation();
+
+    for (double ratio : {fragmentation, std::min(1.0, fragmentation + 0.01)}) {
+        auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+        p_db->set_auto_defrag_ratio(ratio);
+        Object db = p_db;
+        expect_fragmented_db_data(db);
+        EXPECT_EQ(std::filesystem::file_size(test_path), size) << "ratio " << ratio;
+    }
+}
+
+TEST(HTableDB, AutoDefragSkipsOpenFile) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+
+    Object db_1 = new DB(test_path, DataSource::Origin::SOURCE);
+    expect_fragmented_db_data(db_1);
+
+    auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+    p_db->set_auto_defrag_ratio(0.01);
+    Object db_2 = p_db;
+    expect_fragmented_db_data(db_2);
+    EXPECT_EQ(std::filesystem::file_size(test_path), size);
+}
+
+TEST(HTableDB, AutoDefragOfNewFile) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+
+    auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+    p_db->set_auto_defrag_ratio(0.01);
+    Object db = p_db;
+    db.set("x"_key, 1);
+    db.save();
+    db.reset();
+    EXPECT_EQ(db.get("x"_key), 1);
+}
+
+TEST(HTableDB, ConfigureAutoDefragRatio) {
+    delete_db();
+    Finally finally{ []() { delete_db(); nodel::htbl::configure(); } };
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+
+    nodel::htbl::Options options;
+    options.auto_defrag_ratio = 0.01;
+    nodel::htbl::configure(options);
+    {
+        Object db = nodel::bind(String{"htbl://?perm=rw&path="} + test_path);
+        expect_fragmented_db_data(db);
+    }
+    EXPECT_LT(std::filesystem::file_size(test_path), size);
+
+    options.auto_defrag_ratio = -0.5;
+    EXPECT_THROW(nodel::htbl::configure(options), std::invalid_argument);
+    options.auto_defrag_ratio = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(nodel::htbl::configure(options), std::invalid_argument);
+}
+
+TEST(HTableDB, UriAutoDefragRatio) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    nodel::htbl::configure();
+    build_fragmented_db();
+    auto size = std::filesystem::file_size(test_path);
+
+    auto uri = String{"htbl://?perm=rw&path="} + test_path;
+    {
+        Object db = nodel::bind(uri + "&auto_defrag_ratio=0");
+        expect_fragmented_db_data(db);
+    }
+    EXPECT_EQ(std::filesystem::file_size(test_path), size);
+    {
+        Object db = nodel::bind(uri + "&auto_defrag_ratio=0.01");
+        expect_fragmented_db_data(db);
+    }
+    EXPECT_LT(std::filesystem::file_size(test_path), size);
+
+    EXPECT_THROW(nodel::bind(uri + "&auto_defrag_ratio=-1"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&auto_defrag_ratio=half"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&auto_defrag_ratio=0.5x"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&auto_defrag_ratio=nan"), std::invalid_argument);
+    EXPECT_THROW(nodel::bind(uri + "&auto_defrag_ratio=inf"), std::invalid_argument);
+}
+
+bool file_is_defragmented() {
+    Pow2BlockFile file{test_path};
+    return file.is_defragmented();
+}
+
+TEST(HTableDB, DefragmentedFlag) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+    EXPECT_FALSE(file_is_defragmented());
+
+    Pow2BlockFile{}.defragment(test_path);
+    EXPECT_TRUE(file_is_defragmented());
+
+    // Reading leaves the flag set.
+    {
+        Object db = new DB(test_path, DataSource::Origin::SOURCE);
+        expect_fragmented_db_data(db);
+        db.save();  // nothing to save
+    }
+    EXPECT_TRUE(file_is_defragmented());
+
+    // Saving a write clears it.
+    {
+        Object db = new DB(test_path, DataSource::Origin::SOURCE);
+        db.set(0, "zero");
+        db.save();
+    }
+    EXPECT_FALSE(file_is_defragmented());
+
+    // So does saving a delete.
+    Pow2BlockFile{}.defragment(test_path);
+    {
+        Object db = new DB(test_path, DataSource::Origin::SOURCE);
+        db.del(1);
+        db.save();
+    }
+    EXPECT_FALSE(file_is_defragmented());
+
+    // An auto defragmentation sets it.
+    {
+        auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+        p_db->set_auto_defrag_ratio(0.01);
+        Object db = p_db;
+        EXPECT_EQ(db.get(0), "zero");
+    }
+    EXPECT_TRUE(file_is_defragmented());
+}
+
+TEST(HTableDB, AutoDefragSkipsDefragmentedFile) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+    build_fragmented_db();
+
+    // Free a block in the middle of the file, so that it is still
+    // fragmented after defragmentation.
+    with_map([] (ObjectMap& map) { map.remove(Key{50}); });
+    Pow2BlockFile{}.defragment(test_path);
+    auto fragmentation = file_fragmentation();
+    ASSERT_GT(fragmentation, 0.0);
+    ASSERT_TRUE(file_is_defragmented());
+
+    // A defragmentation would discard the stale swap file (see
+    // Pow2BlockFile::swap_save), so it shows that none was done.
+    std::ofstream{swap_path} << "stale";
+    {
+        auto p_db = new DB(test_path, DataSource::Origin::SOURCE);
+        p_db->set_auto_defrag_ratio(fragmentation / 2);
+        Object db = p_db;
+        EXPECT_EQ(db.get(0), "0");
+    }
+    EXPECT_TRUE(std::filesystem::exists(swap_path));
+}
+
+/// The string stored for entry @p index in the fragmentation test, of
+/// @p length bytes.
+std::string frag_value(size_t index, uint16_t length) {
+    return std::string(length, char('a' + index % 26));
 }
 
 /// Fragments a table by repeatedly saving random updates, logging the
