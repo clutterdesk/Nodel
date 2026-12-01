@@ -214,7 +214,7 @@ class Pow2FileState : public Pow2Sizes
 
     void open(const std::filesystem::path& path);
     void close() noexcept;
-    void sync();
+    void sync(bool durable = true);
     void validate() const;
     void defragment();
     double fragmentation() const;
@@ -412,7 +412,10 @@ class Pow2BlockFile : public Pow2Sizes
 
     void open(const std::filesystem::path& path);
     void close() noexcept;
-    void sync()           { if (mp_state) mp_state->sync(); }
+    /// Writes the header and modified pages to storage, and waits for them.
+    /// If @p durable is false, they are only ordered before later writes
+    /// (see @ref barrier_fsync).
+    void sync(bool durable = true) { if (mp_state) mp_state->sync(durable); }
     void validate() const { st().validate(); }
     bool is_open() const  { return mp_state != nullptr; }
 
@@ -639,13 +642,14 @@ void Pow2FileState::close() noexcept {
 /////////////////////////////////////////////////////////////////////////////
 /// Writes the file header, and modified pages, to storage and waits for
 /// them to complete.
-/// - On macOS, the drive's cache is also flushed (see @ref full_fsync).
+/// - On macOS, the drive's cache is also flushed (see @ref full_fsync),
+///   unless @p durable is false (see @ref barrier_fsync).
 /////////////////////////////////////////////////////////////////////////////
 inline
-void Pow2FileState::sync() {
+void Pow2FileState::sync(bool durable) {
     if (!is_open()) return;
     flush_header();
-    m_storage.sync();
+    m_storage.sync(durable);
 }
 
 /////////////////////////////////////////////////////////////////////////////

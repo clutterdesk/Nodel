@@ -26,9 +26,10 @@ constexpr uint64_t default_page_size = HashTable::default_page_size;
 /// - Two Pow2BlockFiles mapping the same file would each cache the file size and
 ///   mapping, and growth through one would corrupt the other, so every DB on
 ///   a path must use the same Pow2BlockFile.
-/// - A file that does not exist, or is empty, is created holding an empty
-///   hash table, atomically.  An existing file with no root block is given an
-///   empty hash table as its root, in place.
+/// - A file that does not exist, is empty, or has no root block is given an
+///   empty hash table, atomically (see @ref Entry::swap_save).
+/// - The file is never modified in place.  Every modification is made to a
+///   copy, which then replaces it, so a crash cannot corrupt it.
 /// - The page size of a created table is fixed when it is created.  An
 ///   existing table keeps its own.
 /// - The class is not synchronized.
@@ -42,33 +43,27 @@ class FileManager
     struct Entry
     {
         Entry(const std::filesystem::path& path, uint64_t page_size)
-          : path{create(path, page_size)}, file{path}, map{file, root_of(file, page_size)}, page_size{page_size} {}
+          : path{create(path, page_size)}, file{path}, map{file, root_of(file)} {}
 
-        /// Modifies the file atomically, using a swap file.
-        /// - The file is copied to the swap file, which is cloned rather than
-        ///   copied where the filesystem supports it.  @p func is called with
-        ///   a map of the copy, which is then renamed over the file, and the
-        ///   file is reopened.
-        /// - If the process exits during the update, the file is either
-        ///   unchanged or fully updated, though a swap file may be left
-        ///   behind.
-        /// - If the operating system crashes, or power is lost, the file is
-        ///   either unchanged or fully updated only if @p sync is true, in
-        ///   which case the swap file is flushed to storage before it is
-        ///   renamed, and the rename is flushed before returning.  If @p sync
-        ///   is false, the rename may reach storage before the modified
-        ///   pages, and the file may be corrupted.
+        /// Modifies the file atomically, using a swap file (see
+        /// @ref swap_save).
+        /// - @p func is called with a map of a copy of the file, which then
+        ///   replaces the file, and the file is reopened.
+        /// - The file is either unchanged or fully updated after a process
+        ///   crash, an operating system crash, or a power loss, whether or
+        ///   not @p sync is true.  If @p sync is true, the update is also
+        ///   durable: it has reached storage when this returns.
         /// - The file is closed during the update, since Windows cannot copy
         ///   or replace a file that is open, so the update invalidates every
         ///   iterator of @ref map.
-        /// - If an exception is thrown, the file is unchanged.
+        /// - If an exception is thrown, the file is unchanged, unless it was
+        ///   thrown while making the replaced file durable.
         template <class Func>
         void update(Func&& func, bool sync);
 
         std::filesystem::path path;
         File     file;
         Map      map;
-        uint64_t page_size;  ///< Page size of a table created in place.
         size_t   ref_count = 1;
 
       private:
@@ -78,22 +73,39 @@ class FileManager
             return swap;
         }
 
+        /// Atomically replaces the file at @p path with a modified version.
+        /// - The swap file is a copy of the file if @p copy is true (cloned,
+        ///   rather than copied, where the filesystem supports it), and
+        ///   otherwise a new block file.  @p func is called with the open
+        ///   swap file, which is then renamed over the file.
+        /// - The swap file is always flushed to storage before the rename,
+        ///   so the rename cannot reach storage before the data it names,
+        ///   and a crash at any point leaves the file either unchanged or
+        ///   fully replaced.  A swap file may be left behind, and is
+        ///   discarded by the next save.
+        /// - If @p durable is true, the swap file is fully flushed (see
+        ///   @ref full_fsync), and the rename is flushed before returning.
+        ///   Otherwise the flush only orders the writes (see
+        ///   @ref barrier_fsync), and a crash may lose the replacement, but
+        ///   never corrupt the file.
+        template <class Func>
+        static void swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func);
+
         /// Creates the file at @p path holding an empty hash table with
-        /// pages of @p page_size bytes, if it does not exist or is empty.
+        /// pages of @p page_size bytes, if it does not exist, is empty, or
+        /// has no root block.
         /// @return @p path.
         static const std::filesystem::path& create(const std::filesystem::path& path, uint64_t page_size);
 
-        /// Returns the root block of @p file, creating an empty table with
-        /// pages of @p page_size bytes if the file has none.
-        static Pow2Addr root_of(File& file, uint64_t page_size) {
+        static Pow2Addr root_of(File& file) {
             if (file.root().is_null())
-                file.set_root(Map::create(file, page_size));
+                throw BlockFileError("hash table file has no root");
             return file.root();
         }
 
         void reopen() {
             file.open(path);
-            map = Map{file, root_of(file, page_size)};
+            map = Map{file, root_of(file)};
         }
     };
 
@@ -120,57 +132,60 @@ class FileManager
     std::unordered_map<std::string, std::unique_ptr<Entry>> m_entries;
 };
 
-inline
-const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size) {
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0)
-        return path;
-    if (ec)
-        throw BlockFileError("stat failed: " + ec.message() + " (" + path.string() + ")");
-
+template <class Func>
+void FileManager::Entry::swap_save(const std::filesystem::path& path, bool copy, bool durable, Func&& func) {
     auto swap = swap_path_of(path);
+    std::error_code ec;
     std::filesystem::remove(swap, ec);
     try {
+        if (copy) clone_file(path, swap);
         {
-            File file{swap};
-            file.set_root(Map::create(file, page_size));
-            file.sync();
+            File swap_file{swap};
+            func(swap_file);
+            swap_file.sync(durable);
         }
-        std::filesystem::rename(swap, path);
-        sync_directory(path.parent_path());
+        replace_file(swap, path, durable);
     } catch (...) {
         std::filesystem::remove(swap, ec);
         throw;
     }
+    if (durable) sync_directory(path.parent_path());
+}
+
+inline
+const std::filesystem::path& FileManager::Entry::create(const std::filesystem::path& path, uint64_t page_size) {
+    std::error_code ec;
+    bool exists = std::filesystem::exists(path, ec) && std::filesystem::file_size(path, ec) > 0;
+    if (ec)
+        throw BlockFileError("stat failed: " + ec.message() + " (" + path.string() + ")");
+
+    if (exists) {
+        File file{path};
+        if (!file.root().is_null())
+            return path;
+    }
+
+    swap_save(path, exists, true, [page_size] (File& file) {
+        file.set_root(Map::create(file, page_size));
+    });
     return path;
 }
 
 template <class Func>
 void FileManager::Entry::update(Func&& func, bool sync) {
-    auto swap = swap_path_of(path);
-    std::error_code ec;
-    std::filesystem::remove(swap, ec);
-
     file.close();
     try {
-        clone_file(path, swap);
-        {
-            File swap_file{swap};
+        swap_save(path, true, sync, [&] (File& swap_file) {
             if (swap_file.root().is_null())
                 throw BlockFileError("hash table file has no root (" + path.string() + ")");
             Map swap_map{swap_file, swap_file.root()};
             func(swap_map);
-            if (sync) swap_file.sync();
-        }
-        std::filesystem::rename(swap, path);
+        });
     } catch (...) {
-        std::filesystem::remove(swap, ec);
         reopen();
         throw;
     }
-
     reopen();
-    if (sync) sync_directory(path.parent_path());
 }
 
 inline
@@ -210,9 +225,10 @@ void FileManager::close(Entry* p_entry) {
 ///   by applying them to a copy of the file, which then replaces it (see
 ///   FileManager::Entry::update).  Where the filesystem cannot clone the file
 ///   (APFS, Btrfs and XFS can), each save copies the whole file.
-/// - A save is atomic across a process crash.  It is atomic across an
-///   operating system crash or power loss only if it is durable, which is
-///   requested with @ref set_sync, or the @c sync option of Object::save.
+/// - A save is atomic across a process crash, an operating system crash
+///   and a power loss.  It is also durable if requested with @ref set_sync,
+///   or the @c sync option of Object::save; otherwise a crash shortly after
+///   a save may lose it, leaving the file as it was before.
 /// - Iteration is in hash table page order, not key order, and iteration over a
 ///   Slice scans the whole table.
 /// - Keys use the canonical Key encoding (see codec.hxx), so keys that

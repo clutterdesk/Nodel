@@ -61,6 +61,29 @@ int full_fsync(int fd) {
 #endif
     return ::fsync(fd);
 }
+
+/////////////////////////////////////////////////////////////////////////////
+/// Waits for the data and metadata of the open file @p fd to reach the
+/// drive, and orders them before any later write, such as a rename, without
+/// necessarily flushing the drive's cache.
+/// - This is enough to keep a later rename from reaching storage before the
+///   data, so a crash leaves either the old or the new file, though the
+///   rename itself may be lost.
+/// - On macOS this is F_BARRIERFSYNC, which is much cheaper than
+///   F_FULLFSYNC.  It falls back to @ref full_fsync where unsupported.
+///   Elsewhere it is fsync.
+/// @return Zero on success, otherwise -1 with errno set.
+/////////////////////////////////////////////////////////////////////////////
+inline
+int barrier_fsync(int fd) {
+#if defined(__APPLE__) && defined(F_BARRIERFSYNC)
+    if (::fcntl(fd, F_BARRIERFSYNC) == 0)
+        return 0;
+    return full_fsync(fd);
+#else
+    return ::fsync(fd);
+#endif
+}
 #endif
 
 /////////////////////////////////////////////////////////////////////////////
@@ -89,7 +112,7 @@ class MappedStorage
     bool     is_open() const;
     uint64_t size() const { return m_size; }
     void     resize(uint64_t new_size);
-    void     sync();
+    void     sync(bool durable = true);
 
     void  read(uint64_t offset, void* p, size_t n) const  { std::memcpy(p, mp_map + offset, n); }
     void  write(uint64_t offset, const void* p, size_t n) { std::memcpy(mp_map + offset, p, n); }
@@ -218,14 +241,18 @@ void MappedStorage::resize(uint64_t new_size) {
 
 /// Writes modified pages, and the file metadata, to storage and waits for
 /// them to complete.
+/// - If @p durable is false, the writes are only ordered before later
+///   writes, and may remain in the drive's cache (see @ref barrier_fsync).
+///   This differs only on macOS.
 inline
-void MappedStorage::sync() {
+void MappedStorage::sync(bool durable) {
     if (mp_map == nullptr) return;
 #ifdef _WIN32
+    (void)durable;
     if (!::FlushViewOfFile(mp_map, 0) || !::FlushFileBuffers(m_file))
         raise_os_error("sync");
 #else
-    if (::msync(mp_map, m_size, MS_SYNC) != 0 || full_fsync(m_fd) != 0)
+    if (::msync(mp_map, m_size, MS_SYNC) != 0 || (durable? full_fsync(m_fd): barrier_fsync(m_fd)) != 0)
         raise_os_error("sync");
 #endif
 }
@@ -317,6 +344,28 @@ void clone_file(const std::filesystem::path& src, const std::filesystem::path& d
     std::error_code ec;
     if (!std::filesystem::copy_file(src, dst, ec))
         throw BlockFileError("copy failed: " + ec.message() + " (" + src.string() + ")");
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Atomically replaces the file at @p dst with the file at @p src.
+/// - A process or operating system crash leaves @p dst either unchanged or
+///   replaced, provided @p src was flushed first (see @ref MappedStorage::sync).
+/// - On Windows, if @p durable is true, the call returns after the rename
+///   has reached storage.  Elsewhere, durability requires
+///   @ref sync_directory afterwards.
+/// @throw BlockFileError on failure.
+/////////////////////////////////////////////////////////////////////////////
+inline
+void replace_file(const std::filesystem::path& src, const std::filesystem::path& dst, bool durable) {
+#ifdef _WIN32
+    DWORD flags = MOVEFILE_REPLACE_EXISTING | (durable? MOVEFILE_WRITE_THROUGH: 0);
+    if (!::MoveFileExW(src.c_str(), dst.c_str(), flags))
+        throw BlockFileError("rename failed: " + std::to_string(::GetLastError()) + " (" + dst.string() + ")");
+#else
+    (void)durable;
+    if (::rename(src.c_str(), dst.c_str()) != 0)
+        throw BlockFileError(std::string{"rename failed: "} + std::strerror(errno) + " (" + dst.string() + ")");
+#endif
 }
 
 /////////////////////////////////////////////////////////////////////////////

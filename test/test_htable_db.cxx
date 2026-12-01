@@ -169,6 +169,32 @@ TEST(HTableDB, SaveReplacesStaleSwapFile) {
     EXPECT_FALSE(map.get("tea"_key).has_value());
 }
 
+TEST(HTableDB, OpenGivesRootlessFileATableBySwap) {
+    delete_db();
+    Finally finally{ []() { delete_db(); } };
+
+    // A valid block file with no root block.
+    { Pow2BlockFile file{test_path}; }
+    {
+        Pow2BlockFile file{test_path};
+        EXPECT_TRUE(file.root().is_null());
+    }
+
+    {
+        Object kst = new DB(test_path, DataSource::Origin::SOURCE);
+        EXPECT_EQ(kst.size(), 0UL);
+        kst.set("x"_key, 1);
+        kst.save();
+    }
+    EXPECT_FALSE(std::filesystem::exists(swap_path));
+
+    Pow2BlockFile file{test_path};
+    file.validate();
+    ASSERT_FALSE(file.root().is_null());
+    ObjectMap map{file, file.root()};
+    EXPECT_EQ(*map.get("x"_key), 1);
+}
+
 TEST(HTableDB, SaveWithSyncOption) {
     build_db();
     Finally finally{ []() { delete_db(); } };
