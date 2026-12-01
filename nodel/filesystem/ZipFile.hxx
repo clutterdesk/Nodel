@@ -138,7 +138,7 @@ void ZipFile::write(const Object& target, const Object& cache, const Object& sav
     }};
 
     // written file entries, and their names in the archive
-    std::vector<std::pair<impl::ZipFileEntry*, std::string>> written;
+    std::vector<std::pair<Object, std::string>> written;
 
     try {
         zip::ZipFileWriter writer{tmp_fpath};
@@ -178,7 +178,7 @@ void ZipFile::write(const Object& target, const Object& cache, const Object& sav
                     p_ds->set_options(options());
                     p_ds->bind(obj);
                 }
-                written.emplace_back(p_ds, name);
+                written.emplace_back(obj, name);  // holds the data source
             }
         }
 
@@ -207,7 +207,8 @@ void ZipFile::write(const Object& target, const Object& cache, const Object& sav
         return;
     }
 
-    for (auto& [p_ds, name] : written) {
+    for (auto& [obj, name] : written) {
+        auto p_ds = obj.data_source<impl::ZipFileEntry>();
         auto p_entry = mp_reader->find(name);
         ASSERT(p_entry != nullptr);
         p_ds->mp_reader = mp_reader;
