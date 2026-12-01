@@ -337,7 +337,7 @@ class DB : public nodel::DataSource
     std::unique_ptr<nodel::DataSource::ItemIterator> item_iter(const Slice&) override;
 
   private:
-    bool open(const Object& target);
+    bool open(const std::filesystem::path& path);
     Map& map() { return mp_entry->map; }
 
   private:
@@ -350,12 +350,11 @@ class DB : public nodel::DataSource
 };
 
 
+/// The file is opened when it is first used, so that the DB may be configured first.
 inline
 DB::DB(const std::filesystem::path& path, Origin origin)
   : nodel::DataSource(Kind::SPARSE, Object::OMAP, origin)
-  , m_path{path} {
-    if (!path.empty()) open(nil);
-}
+  , m_path{path} {}
 
 inline
 DB::~DB() {
@@ -369,9 +368,8 @@ DB::~DB() {
 /// @return False if the file could not be opened, and the error was reported
 /// without throwing.
 inline
-bool DB::open(const Object& target) {
+bool DB::open(const std::filesystem::path& path) {
     if (mp_entry != nullptr) return true;
-    auto path = m_path.empty()? nodel::filesystem::path(target): m_path;
     if (path.empty()) {
         report_read_error("hash table DataSource has no path");
         return false;
@@ -387,7 +385,7 @@ bool DB::open(const Object& target) {
 
 inline
 DB::Cursor::Cursor(DB* p_ds, const Slice& slice) : mp_ds{p_ds}, m_slice{slice} {
-    if (mp_ds->open(nil)) {
+    if (mp_ds->open(mp_ds->m_path)) {
         m_it = mp_ds->map().begin();
         m_end = mp_ds->map().end();
     }
@@ -438,7 +436,7 @@ void DB::configure(const Object& uri) {
 
 inline
 void DB::read(const Object& target) {
-    if (!open(target)) return;
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path)) return;
     try {
         for (auto [key, value] : map())
             read_set(target, key, value);
@@ -454,7 +452,7 @@ void DB::write(const Object& target, const Object& data, const Object& options) 
 
 inline
 Object DB::read_key(const Object& target, const Key& key) {
-    if (!open(target)) return nil;
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path)) return nil;
     try {
         if (auto value = map().get(key))
             return *value;
@@ -471,7 +469,7 @@ void DB::write_key(const Object& target, const Key& key, const Object& value) {
 
 inline
 void DB::commit(const Object& target, const Object& data, const KeyList& del_keys, const Object& options) {
-    if (!open(target)) return;
+    if (!open(m_path.empty()? nodel::filesystem::path(target): m_path)) return;
 
     bool update_all = m_update_all;
     auto updates = std::move(m_updates);

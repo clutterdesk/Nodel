@@ -62,6 +62,27 @@ class TestHTable(unittest.TestCase):
         wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
         self.assertEqual(wd['test.htbl']['tea'], 'FTGFOP')
 
+    def test_create_by_assigning_to_directory(self):
+        wd = nd.bind(f'file://?perm=rw&path={urllib.parse.quote(self.dir)}')
+        wd['test.htbl'] = nd.omap()
+        wd['test.htbl']['tea'] = 'FTGFOP'
+        self.assertFalse(os.path.exists(self.path))
+        nd.save(wd)
+        self.assertTrue(os.path.exists(self.path))
+
+        db = nd.bind(self.uri('r'))
+        self.assertEqual(db['tea'], 'FTGFOP')
+
+    def test_iterate_through_directory(self):
+        db = nd.bind(self.uri('rw'))
+        db['tea'] = 'FTGFOP'
+        db[7] = 1
+        nd.save(db)
+        del db
+
+        wd = nd.bind(f'file://?path={urllib.parse.quote(self.dir)}')
+        self.assertEqual(dict(nd.iter_items(wd['test.htbl'])), {'tea': 'FTGFOP', 7: 1})
+
     def file_page_size(self):
         """The page size of the table in the file."""
         with open(self.path, 'rb') as f:

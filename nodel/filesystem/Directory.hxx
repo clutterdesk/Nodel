@@ -186,8 +186,10 @@ void SubDirectory::write(const Object& target, const Object& cache, const Object
     }
 
     // apply correct data-source to new files/directories
+    // - An item may already have a data-source, which need not be a File or SubDirectory
+    //   (for example, a hash table DB), if it was resolved when the item was assigned.
     for (auto& item: cache.iter_items()) {
-        if (!is_fs(item.second)) {
+        if (!has_data_source(item.second)) {
             auto& key = item.first;
             auto obj = item.second;
             auto item_fpath = fpath / key.to_str();

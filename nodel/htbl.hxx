@@ -40,10 +40,12 @@ void check_page_size(uint64_t page_size) {
                                     std::to_string(page_size));
 }
 
-/// Returns a new DB configured with @p options and @p page_size.
+/// Returns a new DB for the file at @p path, if given, configured with
+/// @p options and @p page_size.
 inline
-DataSource* new_db(uint64_t page_size, DataSource::Origin origin, const Options& options) {
-    auto p_ds = new htbl::DB(origin);
+DataSource* new_db(const std::filesystem::path& path, uint64_t page_size,
+                   DataSource::Origin origin, const Options& options) {
+    auto p_ds = new htbl::DB(path, origin);
     p_ds->set_options(options.base);
     p_ds->set_sync(options.sync);
     p_ds->set_page_size(page_size);
@@ -91,12 +93,12 @@ void configure(Options options={}) {
     detail::check_page_size(options.page_size);
 
     register_uri_scheme("htbl", [options] (const URI& uri, DataSource::Origin origin) -> DataSource* {
-        return detail::new_db(page_size_of(uri, options.page_size), origin, options);
+        return detail::new_db({}, page_size_of(uri, options.page_size), origin, options);
     });
 
     filesystem::default_registry().associate(options.ext,
-        [options] (const Object&, const std::filesystem::path&, DataSource::Origin origin) -> DataSource* {
-            return detail::new_db(options.page_size, origin, options);
+        [options] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
+            return detail::new_db(path, options.page_size, origin, options);
         });
 }
 
@@ -120,8 +122,8 @@ void register_file_extension(const Object& fs_obj, const std::string& ext = ".ht
         return;
     }
     detail::check_page_size(page_size);
-    r_reg->associate(ext, [page_size] (const Object&, const std::filesystem::path&, DataSource::Origin origin) -> DataSource* {
-        return detail::new_db(page_size, origin, Options{});
+    r_reg->associate(ext, [page_size] (const Object&, const std::filesystem::path& path, DataSource::Origin origin) -> DataSource* {
+        return detail::new_db(path, page_size, origin, Options{});
     });
 }
 
