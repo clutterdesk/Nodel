@@ -1,4 +1,5 @@
 /pyext/dist/
+/pyext/build/
 /build/
 **/__pycache__
 **/.DS_Store
@@ -6,3 +7,4 @@
 /Build*/
 /build-win64/
 /.xwin-cache/
+Doxyfile

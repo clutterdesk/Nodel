@@ -1,0 +1,15 @@
+CompileFlags: {CompilationDatabase: BuildDebugTest}
+Diagnostics:
+  Suppress: [unused-parameter]
+  ClangTidy:
+    Remove: [misc-unused-parameters]
+---
+# The pyext sources are built by setuptools, so they aren't in the Eclipse
+# compilation database; clangd borrows flags from a test file instead, which
+# lack the Python headers.
+If:
+  PathMatch: (nodel/)?pyext/.*
+CompileFlags:
+  Add:
+    - -I/usr/local/opt/python@3.14/Frameworks/Python.framework/Versions/3.14/include/python3.14
+    - -DPYNODEL_ROCKSDB=1
