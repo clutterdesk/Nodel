@@ -84,6 +84,93 @@ TEST(Tar, SaveTwiceAndReload) {
 
 
 //////////////////////////////////////////////////////////////////////////////
+// URI binding
+//////////////////////////////////////////////////////////////////////////////
+
+TEST(Tar, BindRead) {
+    Object test_data = bind("file://?path=test_data"_uri);
+    for (auto name : {"example.tar", "example.tgz"}) {
+        auto tar = test_data.get(Key{name});
+        ASSERT_TRUE(tar != nil) << name;
+        EXPECT_TRUE(is_fs(tar)) << name;
+        EXPECT_FALSE(is_dir(tar)) << name;
+        EXPECT_EQ(filesystem::path(tar).filename(), name);
+        ASSERT_EQ(tar.size(), 4UL) << name;
+        EXPECT_EQ(tar.get("['example.json']['teas'][0]"_path), "Assam") << name;
+        EXPECT_EQ(tar.get("more['example.csv'][0][0]"_path), "ONVKX941PP5IYUYN") << name;
+    }
+}
+
+TEST(Tar, BindReadPathInURIPath) {
+    Object wd = bind("file://?path=."_uri);
+    EXPECT_EQ(wd.get("test_data['example.tgz']['example.csv'][0][0]"_path), "G46VLEQFV6ZYO9GV");
+}
+
+TEST(Tar, BindReadOnlyByDefault) {
+    Object test_data = bind("file://?path=test_data"_uri);
+    auto tar = test_data.get("example.tar"_key);
+    ASSERT_TRUE(tar != nil);
+    EXPECT_THROW(tar.set("new.txt"_key, "tea"), WriteProtect);
+    EXPECT_THROW(tar.del("example.json"_key), WriteProtect);
+    EXPECT_THROW(test_data.set("tmp.tar"_key, Object{Object::OMAP}), WriteProtect);
+    EXPECT_FALSE(std::filesystem::exists(filesystem::path(test_data) / "tmp.tar"));
+}
+
+TEST(Tar, BindWrite) {
+    Object test_data = bind("file://?perm=rw&path=test_data"_uri);
+    auto wd = filesystem::path(test_data);
+    Finally finally{ [&test_data] () { test_data.del("tmp.tgz"_key); test_data.save(); } };
+
+    Object content{Object::OMAP};
+    content.set("a.json"_key, "{'tea': 'Assam'}"_json);
+    content.set("dir['b.txt']"_path, "Darjeeling");
+    test_data.set("tmp.tgz"_key, content);
+    test_data.save();
+
+    EXPECT_EQ(tar::TarFileReader{wd / "tmp.tgz"}.compression(), tar::Compression::GZIP);
+
+    // read back through a new binding
+    Object rebound = bind("file://?path=test_data"_uri);
+    EXPECT_EQ(rebound["['tmp.tgz']['a.json'].tea"_path], "Assam");
+    EXPECT_EQ(rebound["['tmp.tgz'].dir['b.txt']"_path], "Darjeeling");
+}
+
+TEST(Tar, BindModify) {
+    auto wd = std::filesystem::current_path() / "test_data";
+    std::filesystem::copy_file(wd / "example.tgz", wd / "tmp.tgz", std::filesystem::copy_options::overwrite_existing);
+    Finally finally{ [&wd] () { std::filesystem::remove(wd / "tmp.tgz"); } };
+
+    Object test_data = bind("file://?perm=rw&path=test_data"_uri);
+    test_data.set("['tmp.tgz']['example.json'].teas[0]"_path, "Oolong");
+    test_data.del("['tmp.tgz']['example.txt']"_path);
+    test_data.save();
+
+    Object rebound = bind("file://?path=test_data"_uri);
+    auto tar = rebound.get("tmp.tgz"_key);
+    EXPECT_EQ(tar.size(), 3UL);
+    EXPECT_EQ(tar.get("['example.json'].teas[0]"_path), "Oolong");
+    EXPECT_EQ(tar.get("['example.txt']"_path), nil);
+    EXPECT_EQ(tar.get("more['example.csv'][0][0]"_path), "ONVKX941PP5IYUYN");
+    EXPECT_EQ(tar::TarFileReader{wd / "tmp.tgz"}.compression(), tar::Compression::GZIP);
+}
+
+TEST(Tar, BindObject) {
+    auto wd = std::filesystem::current_path() / "test_data" / "tmp_bind";
+    Finally finally{ [&wd] () { std::filesystem::remove_all(wd); } };
+
+    Object data{Object::OMAP};
+    data.set("['x.tar']['some.json']"_path, "{'tea': 'Assam'}"_json);
+    Object bound = bind("file://?perm=rw&path=test_data/tmp_bind"_uri, data);
+    bound.save();
+    EXPECT_TRUE(std::filesystem::exists(wd / "x.tar"));
+    EXPECT_EQ(tar::TarFileReader{wd / "x.tar"}.compression(), tar::Compression::NONE);
+
+    Object rebound = bind("file://?path=test_data/tmp_bind"_uri);
+    EXPECT_EQ(rebound["['x.tar']['some.json'].tea"_path], "Assam");
+}
+
+
+//////////////////////////////////////////////////////////////////////////////
 // TarFileReader / TarFileWriter
 //////////////////////////////////////////////////////////////////////////////
 
