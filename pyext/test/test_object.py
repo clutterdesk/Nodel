@@ -90,6 +90,17 @@ class TestObject(unittest.TestCase):
         with self.assertRaises(AttributeError):
             nd.new('tea').no_such_method
 
+    def test_non_map_attribute_missing(self):
+        for obj in [nd.new([1]), nd.Object(5), nd.Object(1.5), nd.Object(True), nd.Object(None)]:
+            with self.assertRaises(AttributeError):
+                obj.foo
+            self.assertFalse(hasattr(obj, 'foo'))
+
+    def test_map_attribute_missing(self):
+        obj = nd.new({'a': 1})
+        self.assertEqual(obj.a, 1)
+        self.assertIsNone(obj.foo)
+
     def test_string_percent_format(self):
         self.assertEqual(nd.new('tea%d') % 5, 'tea5')
         self.assertEqual(nd.new('%s-%s') % ('a', 'b'), 'a-b')

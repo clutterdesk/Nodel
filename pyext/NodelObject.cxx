@@ -1527,14 +1527,22 @@ static PyObject* NodelObject_getattro(PyObject* self, PyObject* name) {
     NodelObject* nd_self = (NodelObject*)self;
     Object& self_obj = nd_self->obj;
 
-    if (self_obj.type() == Object::STR) {
-        // expose the methods of Python str, such as upper and split
-        RefMgr py_str = support.to_py(self_obj);
-        if (py_str.get() == NULL) return NULL;
-        return PyObject_GetAttr(py_str.get(), name);
-    }
-
     try {
+        if (!nodel::is_map(self_obj)) {
+            if (self_obj.type() == Object::STR) {
+                // expose the methods of Python str, such as upper and split
+                RefMgr py_str = support.to_py(self_obj);
+                if (py_str.get() == NULL) return NULL;
+                return PyObject_GetAttr(py_str.get(), name);
+            }
+
+            // only maps have keys that can be accessed as attributes
+            std::string type_name{self_obj.type_name()};
+            PyErr_Format(PyExc_AttributeError, "nodel.Object of type '%s' has no attribute '%U'",
+                         type_name.c_str(), name);
+            return NULL;
+        }
+
         Object attr_value = self_obj.get(support.to_key(name));
         if (attr_value.is_nil()) Py_RETURN_NONE;
         return support.prepare_return_value(attr_value);
