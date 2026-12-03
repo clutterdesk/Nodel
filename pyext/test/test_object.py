@@ -44,6 +44,92 @@ class TestObject(unittest.TestCase):
         obj.word += 'time'
         self.assertEqual(obj.word, "teatime")
 
+    def test_string_bool(self):
+        self.assertTrue(nd.new('tea'))
+        self.assertTrue(nd.new('false'))
+        self.assertTrue(nd.new('0'))
+        self.assertFalse(nd.new(''))
+
+    def test_string_index(self):
+        obj = nd.new('tea')
+        self.assertEqual(obj[0], 't')
+        self.assertEqual(obj[-1], 'a')
+        with self.assertRaises(IndexError):
+            obj[3]
+        with self.assertRaises(IndexError):
+            obj[-4]
+
+    def test_string_index_unicode(self):
+        obj = nd.new('café')
+        self.assertEqual(obj[3], 'é')
+        self.assertEqual(obj[-1], 'é')
+
+    def test_string_len_unicode(self):
+        self.assertEqual(len(nd.new('café')), 4)
+        self.assertEqual(len(nd.new('茶🍵')), 2)
+
+    def test_string_reversed(self):
+        self.assertEqual(list(reversed(nd.new('tea'))), ['a', 'e', 't'])
+        self.assertEqual(''.join(reversed(nd.new('café'))), 'éfac')
+
+    def test_string_methods(self):
+        obj = nd.new('tea time')
+        self.assertEqual(obj.upper(), 'TEA TIME')
+        self.assertEqual(obj.split(), ['tea', 'time'])
+        self.assertEqual(obj.replace('t', 'T'), 'Tea Time')
+        self.assertTrue(obj.startswith('tea'))
+        self.assertEqual(obj.find('time'), 4)
+        self.assertEqual(obj.count('t'), 2)
+        self.assertEqual(nd.new('-').join(['a', 'b']), 'a-b')
+        self.assertEqual(nd.new('{}!').format('hi'), 'hi!')
+        self.assertEqual(nd.new('café').encode(), 'café'.encode())
+        self.assertTrue(nd.new('42').isdigit())
+        self.assertEqual(obj, 'tea time')  # unchanged
+
+    def test_string_method_missing(self):
+        with self.assertRaises(AttributeError):
+            nd.new('tea').no_such_method
+
+    def test_string_percent_format(self):
+        self.assertEqual(nd.new('tea%d') % 5, 'tea5')
+        self.assertEqual(nd.new('%s-%s') % ('a', 'b'), 'a-b')
+        self.assertEqual(nd.new('%s') % nd.new('x'), 'x')
+        self.assertEqual(nd.new('%d') % nd.Object(7), '7')
+        self.assertEqual('a%sb' % nd.new('x'), 'axb')
+        with self.assertRaises(TypeError):
+            nd.new('%d %d') % 1
+
+    def test_string_percent_format_inplace(self):
+        obj = nd.new({'s': 'tea%d'})
+        obj.s %= 5
+        self.assertEqual(obj.s, 'tea5')
+
+    def test_format_spec(self):
+        obj = nd.new('tea')
+        self.assertEqual(f'{obj:>5}', '  tea')
+        self.assertEqual(format(obj, '^7'), '  tea  ')
+        self.assertEqual(f'{obj}', 'tea')
+        self.assertEqual(f'{nd.Object(3.14159):.2f}', '3.14')
+        self.assertEqual(f'{nd.Object(42):05d}', '00042')
+
+    def test_string_repeat(self):
+        obj = nd.new('tea')
+        self.assertEqual(obj * 2, 'teatea')
+        self.assertEqual(2 * obj, 'teatea')
+        self.assertEqual(obj * nd.Object(2), 'teatea')
+        self.assertEqual(nd.Object(2) * obj, 'teatea')
+        self.assertEqual(obj * 0, '')
+        self.assertEqual(obj * -1, '')
+        self.assertEqual(type(obj * 2), str)
+        with self.assertRaises(TypeError):
+            obj * 'x'
+
+    def test_list_repeat(self):
+        obj = nd.new([1, 2])
+        self.assertEqual(obj * 2, [1, 2, 1, 2])
+        self.assertEqual(2 * obj, [1, 2, 1, 2])
+        self.assertEqual(obj * -1, [])
+
     def test_string_repeat_inplace(self):
         obj = nd.new('tea')
         obj *= 2

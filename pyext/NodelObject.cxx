@@ -153,41 +153,45 @@ static PyObject* NodelObject_subtract(PyObject* arg1, PyObject* arg2) {
     }
 }
 
-static PyObject* NodelObject_sq_repeat(PyObject* self, Py_ssize_t count);
+// Convert a NodelObject operand of a binary operator to its Python equivalent.
+// Numbers, strings and lists are supported, so that operations such as sequence
+// repetition and string formatting work the same as for native Python objects.
+static PyObject* operand_to_py(NodelObject* nd_obj) {
+    auto& obj = nd_obj->obj;
+    switch (obj.type()) {
+        case Object::INT:
+        case Object::UINT:
+        case Object::FLOAT: return num_to_py(nd_obj);
+        case Object::STR:
+        case Object::LIST:  return support.to_py(obj);
+        default: {
+            python::raise_type_error(obj);
+            return NULL;
+        }
+    }
+}
 
 static PyObject* NodelObject_multiply(PyObject* arg1, PyObject* arg2) {
     if (NodelObject_CheckExact(arg1)) {
-        NodelObject* nd_obj = (NodelObject*)arg1;
-        if (nodel::is_number(nd_obj->obj)) {
-            PyObject* val = num_to_py(nd_obj);
-            if (val == NULL) return NULL;
-            return PyNumber_Multiply(val, arg2);
-        } else if (nd_obj->obj.type() == Object::LIST) {
-            Py_ssize_t repeats = PyLong_AsUnsignedLongLong(arg2);
-            return NodelObject_sq_repeat(arg1, repeats);
-        } else {
-            python::raise_type_error(nd_obj->obj);
-            return NULL;
-        }
+        RefMgr val = operand_to_py((NodelObject*)arg1);
+        if (val.get() == NULL) return NULL;
+        return PyNumber_Multiply(val.get(), arg2);
     } else {
-        NodelObject* nd_obj = (NodelObject*)arg2;
-        PyObject* val = num_to_py(nd_obj);
-        if (val == NULL) return NULL;
-        return PyNumber_Multiply(arg1, val);
+        RefMgr val = operand_to_py((NodelObject*)arg2);
+        if (val.get() == NULL) return NULL;
+        return PyNumber_Multiply(arg1, val.get());
     }
 }
 
 static PyObject* NodelObject_remainder(PyObject* arg1, PyObject* arg2) {
     if (NodelObject_CheckExact(arg1)) {
-        NodelObject* nd_obj = (NodelObject*)arg1;
-        PyObject* val = num_to_py(nd_obj);
-        if (val == NULL) return NULL;
-        return PyNumber_Remainder(val, arg2);
+        RefMgr val = operand_to_py((NodelObject*)arg1);
+        if (val.get() == NULL) return NULL;
+        return PyNumber_Remainder(val.get(), arg2);
     } else {
-        NodelObject* nd_obj = (NodelObject*)arg2;
-        PyObject* val = num_to_py(nd_obj);
-        if (val == NULL) return NULL;
-        return PyNumber_Remainder(arg1, val);
+        RefMgr val = operand_to_py((NodelObject*)arg2);
+        if (val.get() == NULL) return NULL;
+        return PyNumber_Remainder(arg1, val.get());
     }
 }
 
@@ -270,6 +274,8 @@ static PyObject* NodelObject_absolute(PyObject* self) {
 static int NodelObject_bool(PyObject* self) {
     NodelObject* nd_self = (NodelObject*)self;
     auto& self_obj = nd_self->obj;
+    // Python truth semantics: a string is true if it is non-empty
+    if (self_obj.type() == Object::STR) return self_obj.size() > 0? 1: 0;
     return self_obj.cast<bool>()? 1: 0;
 }
 
@@ -587,7 +593,16 @@ static PyObject* NodelObject_inplace_multiply(PyObject* arg1, PyObject* arg2) {
 }
 
 static PyObject* NodelObject_inplace_remainder(PyObject* arg1, PyObject* arg2) {
-    if (NodelObject_CheckExact(arg2)) {
+    if (NodelObject_CheckExact(arg1) && ((NodelObject*)arg1)->obj.type() == Object::STR) {
+        // string formatting: s %= args
+        RefMgr result = NodelObject_remainder(arg1, arg2);
+        if (result.get() == NULL) return NULL;
+        auto& obj = ((NodelObject*)arg1)->obj;
+        support.assign(obj, support.to_object(result.get()));
+        obj.set_unsaved();
+        Py_INCREF(arg1);
+        return arg1;
+    } else if (NodelObject_CheckExact(arg2)) {
         RefMgr ref = num_to_py((NodelObject*)arg2);
         return NodelObject_inplace_remainder(arg1, ref.get());
     } else if (NodelObject_CheckExact(arg1)) {
@@ -1109,6 +1124,13 @@ static Py_ssize_t NodelObject_mp_length(PyObject* self) {
             python::raise_type_error(self_obj);
             return -1;
         }
+        if (self_obj.type() == Object::STR) {
+            // count code points, like Python str, by skipping UTF-8 continuation bytes
+            Py_ssize_t n = 0;
+            for (unsigned char c : self_obj.as<String>())
+                if ((c & 0xC0) != 0x80) ++n;
+            return n;
+        }
         return (Py_ssize_t)self_obj.size();
     } catch (const std::exception& ex) {
         PyErr_SetString(PyExc_RuntimeError, ex.what());
@@ -1134,6 +1156,11 @@ static PyObject* NodelObject_mp_subscript(PyObject* self, PyObject* key) {
                 auto slice = support.to_slice(key);
                 return (PyObject*)NodelObject_wrap(self_obj.get(slice));
             }
+        } else if (self_obj.type() == Object::STR) {
+            // index by code point, and raise IndexError, like Python str
+            RefMgr po = support.to_py(self_obj);
+            if (po.get() == NULL) return NULL;
+            return PyObject_GetItem(po.get(), key);
         } else {
             auto nd_key = support.to_key(key);
             if (!require_subscript(self_obj, nd_key)) return NULL;
@@ -1252,6 +1279,11 @@ static PyObject* NodelObject_sq_repeat(PyObject* self, Py_ssize_t count) {
 static PyObject* NodelObject_sq_item(PyObject* self, Py_ssize_t index) {
     NodelObject* nd_self = (NodelObject*)self;
     auto& self_obj = nd_self->obj;
+    if (self_obj.type() == Object::STR) {
+        RefMgr po = support.to_py(self_obj);
+        if (po.get() == NULL) return NULL;
+        return PySequence_GetItem(po.get(), index);
+    }
     if (index == std::numeric_limits<Py_ssize_t>::max() || (size_t)index >= self_obj.size())
         return NULL;
     return (PyObject*)NodelObject_wrap(self_obj.get(index));
@@ -1370,7 +1402,25 @@ static PySequenceMethods NodelObject_as_sequence = {
 // NodelObject Methods
 //-----------------------------------------------------------------------------
 
+static PyObject* NodelObject_format(PyObject* self, PyObject* spec) {
+    if (!PyUnicode_Check(spec)) {
+        PyErr_SetString(PyExc_TypeError, "format spec must be a str");
+        return NULL;
+    }
+
+    // an empty spec is the same as str(self)
+    if (PyUnicode_GetLength(spec) == 0) return PyObject_Str(self);
+
+    // otherwise, format the equivalent Python object, so that specs for
+    // strings and numbers, such as '>10' and '.2f', work as expected
+    auto& self_obj = ((NodelObject*)self)->obj;
+    RefMgr po = support.to_py(self_obj);
+    if (po.get() == NULL) return NULL;
+    return PyObject_Format(po.get(), spec);
+}
+
 static PyMethodDef NodelObject_methods[] = {
+    {"__format__", (PyCFunction)NodelObject_format, METH_O, "Format the object with a format spec."},
     {NULL, NULL}
 };
 
@@ -1476,6 +1526,14 @@ static PyObject* NodelObject_getattro(PyObject* self, PyObject* name) {
 
     NodelObject* nd_self = (NodelObject*)self;
     Object& self_obj = nd_self->obj;
+
+    if (self_obj.type() == Object::STR) {
+        // expose the methods of Python str, such as upper and split
+        RefMgr py_str = support.to_py(self_obj);
+        if (py_str.get() == NULL) return NULL;
+        return PyObject_GetAttr(py_str.get(), name);
+    }
+
     try {
         Object attr_value = self_obj.get(support.to_key(name));
         if (attr_value.is_nil()) Py_RETURN_NONE;
