@@ -52,9 +52,11 @@ cond_libs = [
 
 setup(
     cmdclass={'build_ext': parallel_build_ext},
+    packages=['nodel'],
+    package_dir={'': 'src'},
     ext_modules=[
         Extension(
-            name='nodel',
+            name='nodel._nodel',
             version='0.2',
             url='https://github.com/clutterdesk/Nodel',
             define_macros=[

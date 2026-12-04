@@ -276,7 +276,7 @@ if (CMAKE_CROSSCOMPILING AND WIN32)
 
     file(GLOB NODEL_PYEXT_SRC ${CMAKE_SOURCE_DIR}/pyext/*.cxx)
     add_library(nodel_pyext MODULE ${NODEL_PYEXT_SRC})
-    set_target_properties(nodel_pyext PROPERTIES OUTPUT_NAME nodel PREFIX "" SUFFIX ".pyd")
+    set_target_properties(nodel_pyext PROPERTIES OUTPUT_NAME _nodel PREFIX "" SUFFIX ".pyd")
     target_compile_features(nodel_pyext PRIVATE cxx_std_20)
     target_compile_definitions(nodel_pyext PRIVATE PYNODEL_ROCKSDB=0)
     target_include_directories(nodel_pyext PRIVATE
@@ -307,7 +307,8 @@ if (CMAKE_CROSSCOMPILING AND WIN32)
             DEPENDS nodel_pyext
             COMMAND ${NODEL_HOST_PYTHON} -m venv ${CMAKE_BINARY_DIR}/venv-host
             COMMAND ${NODEL_HOST_VENV_PYTHON} -m pip install --quiet wheel
-            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:nodel_pyext> ${NODEL_WHEEL_STAGE}/
+            COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/pyext/src/nodel ${NODEL_WHEEL_STAGE}/nodel
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:nodel_pyext> ${NODEL_WHEEL_STAGE}/nodel/
             COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/dist
             COMMAND ${NODEL_HOST_VENV_PYTHON} -m wheel pack ${NODEL_WHEEL_STAGE} -d ${CMAKE_BINARY_DIR}/dist
             COMMENT "Packaging Python C-API extension wheel (${NODEL_PYEXT_TAG})"
@@ -360,6 +361,8 @@ else()
         DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS}
                 ${CMAKE_SOURCE_DIR}/pyext/setup.py
                 ${CMAKE_SOURCE_DIR}/pyext/setup.cfg
+                ${CMAKE_SOURCE_DIR}/pyext/src/nodel/__init__.py
+                ${CMAKE_SOURCE_DIR}/pyext/src/nodel/ipython.py
         COMMAND ${Python3_EXECUTABLE} -m venv ${CMAKE_BINARY_DIR}/venv
         COMMAND ${NODEL_VENV_PYTHON} -m pip install setuptools build
         COMMAND ${CMAKE_COMMAND} -E env
