@@ -53,7 +53,23 @@ class TestFilesystem(unittest.TestCase):
             wd = nd.bind(f'file://?path={path}&perm=r')
             self.assertEqual(wd.tmp['tea.txt'], 'FTGFOP')
         finally:
-            shutil.rmtree(os.path.join(path, 'tmp'))                               
+            shutil.rmtree(os.path.join(path, 'tmp'))
+
+    def test_unloaded_str_index_slice_hash(self):
+        # A freshly bound file is backed by a DataSource that has not been read yet
+        try:
+            path = urllib.parse.quote(os.path.dirname(__file__))
+            wd = nd.bind(f'file://?path={path}&perm=rw')
+            wd.tmp = {'tea.txt': 'FTGFOP'}
+            nd.save(wd)
+            wd = nd.bind(f'file://?path={path}&perm=r')
+            self.assertEqual(wd.tmp['tea.txt'][0], 'F')
+            wd = nd.bind(f'file://?path={path}&perm=r')
+            self.assertEqual(wd.tmp['tea.txt'][1:3], 'TG')
+            wd = nd.bind(f'file://?path={path}&perm=r')
+            self.assertEqual(hash(wd.tmp['tea.txt']), hash('FTGFOP'))
+        finally:
+            shutil.rmtree(os.path.join(path, 'tmp'))
 
     def test_save_inplace_str(self):
         try:

@@ -395,7 +395,7 @@ PyObject* Support::to_py(const Object& obj) {
         case Object::UINT:  return PyLong_FromUnsignedLongLong(obj.as<UInt>());
         case Object::FLOAT: return PyFloat_FromDouble(obj.as<Float>());
         case Object::STR: {
-            auto& str = std::get<0>(*obj.m_repr.ps);
+            auto& str = obj.as<String>();  // handles DSRC
             return python::to_str(str);
         }
         case Object::LIST: {
@@ -447,7 +447,7 @@ int Support::hash(const Object& obj, Py_hash_t* out_hash) {
             break;
         }
         case Object::STR: {
-            auto& str = std::get<0>(*obj.m_repr.ps);
+            auto& str = obj.as<String>();  // handles DSRC
             RefMgr po = python::to_str(str);
             *out_hash = PyObject_Hash(po.get());
             break;
