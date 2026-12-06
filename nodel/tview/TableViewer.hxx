@@ -29,8 +29,10 @@
 #include <curses.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <stdexcept>
 #include <string>
@@ -136,9 +138,88 @@ inline std::vector<std::wstring> wrap(const std::wstring& s, int cols) {
 } // namespace text
 
 /////////////////////////////////////////////////////////////////////////////
+/// Guess whether the first row of a list of lists is a header row.
+/// - The first row must be a LIST of strings (not all empty, no duplicates),
+///   followed by at least one more row.
+/// - Each column then votes, as in Python's csv.Sniffer.has_header, using up
+///   to @p sample data rows:
+///   - if the data cells are all numeric (numbers, or strings that parse as
+///     numbers), a non-numeric first-row cell votes for a header, and a
+///     numeric one votes against;
+///   - otherwise, if the data cells all have the same length, a first-row
+///     cell of a different length votes for a header, and one of the same
+///     length votes against.
+/// - The first row is a header if the votes for outnumber the votes against.
+/////////////////////////////////////////////////////////////////////////////
+inline bool detect_header(const Object& table, size_t sample=100) {
+    if (table.type() != Object::LIST || table.size() < 2) return false;
+    auto header = table.get(0);
+    if (header.type() != Object::LIST || header.size() == 0) return false;
+
+    std::vector<std::string> labels;
+    bool any_label = false;
+    for (size_t c = 0; c < header.size(); ++c) {
+        auto cell = header.get((Int)c);
+        if (cell.type() != Object::STR) return false;
+        auto label = cell.to_str();
+        if (!label.empty()) {
+            if (std::find(labels.begin(), labels.end(), label) != labels.end()) return false;
+            any_label = true;
+        }
+        labels.push_back(std::move(label));
+    }
+    if (!any_label) return false;
+
+    auto is_number = [] (const std::string& s) {
+        auto b = s.find_first_not_of(" \t");
+        if (b == std::string::npos) return false;
+        auto e = s.find_last_not_of(" \t") + 1;
+        std::string t = s.substr(b, e - b);
+        char* end = nullptr;
+        errno = 0;
+        std::strtod(t.c_str(), &end);
+        return end == t.c_str() + t.size() && errno == 0;
+    };
+
+    size_t n_rows = std::min(table.size(), sample + 1);
+    int votes = 0;
+    for (size_t c = 0; c < labels.size(); ++c) {
+        bool all_numeric = true;
+        bool same_length = true;
+        size_t length = 0;
+        size_t n_cells = 0;
+        for (size_t r = 1; r < n_rows; ++r) {
+            auto row = table.get((Int)r);
+            if (row.type() != Object::LIST || c >= row.size()) continue;
+            auto cell = row.get((Int)c);
+            if (cell.is_nil()) continue;
+            auto t = cell.type();
+            bool numeric = t == Object::INT || t == Object::UINT || t == Object::FLOAT ||
+                           (t == Object::STR && is_number(cell.to_str()));
+            all_numeric = all_numeric && numeric;
+            size_t len = text::widen(cell.to_str(), true).size();
+            if (n_cells == 0) length = len;
+            else if (len != length) same_length = false;
+            ++n_cells;
+        }
+        if (n_cells == 0 || labels[c].empty()) continue;
+        if (all_numeric) {
+            votes += is_number(labels[c])? -1: 1;
+        } else if (same_length) {
+            votes += text::widen(labels[c], true).size() == length? -1: 1;
+        }
+    }
+    return votes > 0;
+}
+
+/////////////////////////////////////////////////////////////////////////////
 /// Interactive viewer for a nodel LIST whose elements are LISTs (rows).
 /// - Rows may have different lengths; missing cells are shown blank.
 /// - A row that is not a LIST is shown as a single cell in column 0.
+/// - If the first row looks like a header (see detect_header), its cells label
+///   the columns instead of column numbers. The 'h' key toggles this.
+/// - Row numbers are indices into the table, so with a header the first data
+///   row is row 1.
 /////////////////////////////////////////////////////////////////////////////
 class TableViewer
 {
@@ -149,6 +230,7 @@ class TableViewer
             auto row = m_table.get((Int)r);
             m_n_cols = std::max(m_n_cols, row.type() == Object::LIST? row.size(): (size_t)1);
         }
+        set_header(detect_header(m_table));
     }
 
     /// Run the viewer on the terminal that curses has already been initialized on.
@@ -174,6 +256,10 @@ class TableViewer
 
     static constexpr int col_gap = 2;
 
+    // key codes for Ctrl+Home/End, which curses has no constants for (see init_screen)
+    static constexpr int key_ctrl_home = KEY_MAX + 1;
+    static constexpr int key_ctrl_end  = KEY_MAX + 2;
+
     // --- data access ---------------------------------------------------
 
     Object cell(size_t r, size_t c) const {
@@ -193,17 +279,39 @@ class TableViewer
         return t == Object::INT || t == Object::UINT || t == Object::FLOAT;
     }
 
+    /// First row index of the data (1 when the first row is a header).
+    size_t first_row() const { return m_has_header? 1: 0; }
+
+    void set_header(bool has_header) {
+        bool was_header = m_has_header;
+        m_has_header = has_header && m_n_rows > 0;
+        m_width_cache.clear();  // column labels changed
+        if (m_cur_row < first_row()) m_cur_row = first_row();
+        if (m_top_row < first_row()) m_top_row = first_row();
+        // when the header row becomes data, show it if the view was at the top
+        if (was_header && !m_has_header && m_top_row == 1) m_top_row = 0;
+    }
+
+    /// Label for column @p c: the header cell, or the column number.
+    std::string col_label(size_t c) const {
+        if (m_has_header) {
+            auto header = m_table.get(0);
+            if (c < header.size()) return cell_str(header.get((Int)c));
+        }
+        return std::to_string(c);
+    }
+
     // --- geometry ------------------------------------------------------
 
-    /// Maximum width of a column view: half the terminal width, minus 4.
-    int max_col_width() const { return std::max(1, COLS / 2 - 4); }
+    /// Maximum width of a column view: a third of the terminal width, minus the column gap.
+    int max_col_width() const { return std::max(1, COLS / 3 - col_gap); }
 
     /// Natural (uncapped) display width of column @p c over all rows; cached.
     int natural_width(size_t c) {
         auto it = m_width_cache.find(c);
         if (it != m_width_cache.end()) return it->second;
-        int w = (int)std::to_string(c).size();  // header label
-        for (size_t r = 0; r < m_n_rows; ++r) {
+        int w = text::width(text::widen(col_label(c), true));
+        for (size_t r = first_row(); r < m_n_rows; ++r) {
             w = std::max(w, text::width(text::widen(cell_str(cell(r, c)), true)));
         }
         m_width_cache[c] = w;
@@ -252,6 +360,7 @@ class TableViewer
     /// Adjust m_top_row and m_left_col so the cursor cell is on screen.
     void scroll_to_cursor() {
         auto h = (size_t)body_height();
+        if (m_top_row < first_row()) m_top_row = first_row();
         if (m_cur_row < m_top_row) m_top_row = m_cur_row;
         else if (m_cur_row >= m_top_row + h) m_top_row = m_cur_row - h + 1;
 
@@ -263,24 +372,53 @@ class TableViewer
 
     void handle_key(int ch) {
         size_t page = std::max(1, body_height() - 1);
-        size_t last_row = m_n_rows > 0? m_n_rows - 1: 0;
+        size_t first = first_row();
+        size_t last_row = m_n_rows > first? m_n_rows - 1: first;
         size_t last_col = m_n_cols > 0? m_n_cols - 1: 0;
 
+        m_unknown_key.clear();
         switch (ch) {
-            case KEY_UP:    if (m_cur_row > 0) --m_cur_row; break;
+            case KEY_UP:    if (m_cur_row > first) --m_cur_row; break;
             case KEY_DOWN:  if (m_cur_row < last_row) ++m_cur_row; break;
             case KEY_LEFT:  if (m_cur_col > 0) --m_cur_col; break;
             case KEY_RIGHT: if (m_cur_col < last_col) ++m_cur_col; break;
-            case KEY_PPAGE: m_cur_row = m_cur_row > page? m_cur_row - page: 0; break;
+            case KEY_PPAGE: m_cur_row = m_cur_row > first + page? m_cur_row - page: first; break;
             case KEY_NPAGE: m_cur_row = std::min(last_row, m_cur_row + page); break;
-            case KEY_HOME:  m_cur_col = 0; break;
-            case KEY_END:   m_cur_col = last_col; break;
-            case 'g':       m_cur_row = 0; break;
+            case KEY_HOME:  [[fallthrough]];
+            case KEY_BEG:   [[fallthrough]];
+            case 0x01:      [[fallthrough]];  // Ctrl-A
+            case '^':       m_cur_col = 0; break;
+            case KEY_END:   [[fallthrough]];
+            case 0x05:      [[fallthrough]];  // Ctrl-E
+            case '$':       m_cur_col = last_col; break;
+            case key_ctrl_home: [[fallthrough]];
+            case 'g':       m_cur_row = first; break;
+            case 'h':       set_header(!m_has_header); break;
+            case key_ctrl_end: [[fallthrough]];
             case 'G':       m_cur_row = last_row; break;
             case KEY_RESIZE: break;  // geometry is recomputed on every draw
-            default: return;
+            default: m_unknown_key = describe_key(ch); return;
         }
         scroll_to_cursor();
+    }
+
+    /// Printable description of an unrecognized key, shown in the status line so
+    /// that key bindings can be diagnosed. For ESC, the rest of the escape
+    /// sequence is read and shown too, e.g. "^[[1;2H".
+    static std::string describe_key(int ch) {
+        if (ch != 27) {
+            auto name = keyname(ch);
+            return name? name: std::to_string(ch);
+        }
+        std::string seq = "^[";
+        nodelay(stdscr, TRUE);
+        for (int next; (next = getch()) != ERR; ) {
+            if (next == 27) seq += "^[";
+            else if (next >= 0x20 && next < 0x7f) seq += (char)next;
+            else { auto name = keyname(next); seq += name? name: "?"; }
+        }
+        nodelay(stdscr, FALSE);
+        return seq;
     }
 
     // --- drawing -------------------------------------------------------
@@ -289,12 +427,18 @@ class TableViewer
         cbreak();
         noecho();
         keypad(stdscr, TRUE);
+        // Terminals disagree on Home/End, and curses only knows the sequence in the
+        // terminfo entry, so register the common variants as well.
+        for (auto seq : {"\033[H", "\033OH", "\033[1~", "\033[7~"}) define_key(seq, KEY_HOME);
+        for (auto seq : {"\033[F", "\033OF", "\033[4~", "\033[8~"}) define_key(seq, KEY_END);
+        for (auto seq : {"\033[1;5H", "\033[7^"}) define_key(seq, key_ctrl_home);
+        for (auto seq : {"\033[1;5F", "\033[8^"}) define_key(seq, key_ctrl_end);
         curs_set(0);
         if (has_colors()) {
             start_color();
             use_default_colors();
-            init_pair(1, COLOR_CYAN, -1);    // header / gutter
-            init_pair(2, COLOR_YELLOW, -1);  // cursor row/col labels
+            init_pair(1, COLOR_CYAN, -1);    // separator
+            init_pair(2, COLOR_YELLOW, -1);  // cursor row/col labels (shown reversed)
         }
     }
 
@@ -307,21 +451,25 @@ class TableViewer
         auto spans = visible_columns();
         size_t n_rows = visible_row_count();
         int gutter = gutter_width();
-        auto header_attr = has_colors()? COLOR_PAIR(1): A_DIM;
-        auto label_attr = (has_colors()? COLOR_PAIR(2): A_NORMAL) | A_BOLD;
+        // row numbers, column numbers and status are shown in reverse video
+        auto meta_attr = A_REVERSE;
+        auto label_attr = A_REVERSE | A_BOLD | (has_colors()? COLOR_PAIR(2): A_NORMAL);
+        auto separator_attr = has_colors()? COLOR_PAIR(1): A_DIM;
 
-        // column header
+        // column numbers: a full-width bar
+        attrset(meta_attr);
+        put(header_y(), 0, std::wstring(COLS, L' '));
         for (auto& span : spans) {
-            attrset(span.col == m_cur_col? label_attr: header_attr);
-            put(header_y(), span.x, text::fit(text::widen(std::to_string(span.col), true), span.w));
+            attrset(span.col == m_cur_col? label_attr: meta_attr);
+            put(header_y(), span.x, text::fit(text::widen(col_label(span.col), true), span.w));
         }
 
         // body
         for (size_t i = 0; i < n_rows; ++i) {
             size_t r = m_top_row + i;
             int y = body_y() + (int)i;
-            attrset(r == m_cur_row? label_attr: header_attr);
-            put(y, 0, text::fit(text::widen(std::to_string(r), true), gutter - 1, true));
+            attrset(r == m_cur_row? label_attr: meta_attr);
+            put(y, 0, text::fit(text::widen(std::to_string(r), true), gutter - 1, true) + L" ");
             for (auto& span : spans) {
                 auto obj = cell(r, span.col);
                 auto s = text::fit(text::widen(cell_str(obj), true), span.w, is_numeric(obj));
@@ -331,17 +479,18 @@ class TableViewer
         }
         attrset(A_NORMAL);
 
-        if (m_n_rows == 0 || m_n_cols == 0) {
+        bool no_data = m_n_rows <= first_row() || m_n_cols == 0;
+        if (no_data) {
             put(body_y(), gutter + 1, L"(empty table)");
         }
 
         // separator
-        attrset(header_attr);
+        attrset(separator_attr);
         put(separator_y(), 0, std::wstring(COLS, L'\u2500'));
 
         // detail: full content of the cursor cell, wrapped
         attrset(A_NORMAL);
-        if (m_n_rows > 0 && m_n_cols > 0) {
+        if (!no_data) {
             auto obj = cell(m_cur_row, m_cur_col);
             auto lines = text::wrap(text::widen(cell_str(obj), false), COLS);
             int h = detail_height();
@@ -354,14 +503,16 @@ class TableViewer
         // status
         attrset(A_REVERSE);
         std::string type;
-        if (m_n_rows > 0 && m_n_cols > 0) {
+        if (!no_data) {
             auto obj = cell(m_cur_row, m_cur_col);
             type = obj.is_empty()? "missing": std::string{obj.type_name()};
         }
         std::string status = " Row " + std::to_string(m_cur_row) + " of " + std::to_string(m_n_rows)
                            + "  Col " + std::to_string(m_cur_col) + " of " + std::to_string(m_n_cols)
                            + (type.empty()? "": "  [" + type + "]");
-        std::string keys = "arrows/PgUp/PgDn/Home/End/g/G move  q quit ";
+        std::string keys = m_unknown_key.empty()
+            ? "arrows/PgUp/PgDn/Home/End/^/$/g/G move  h header  q quit "
+            : "unknown key: " + m_unknown_key + " ";
         int pad = COLS - (int)status.size() - (int)keys.size();
         std::string line = pad > 0? status + std::string(pad, ' ') + keys: status;
         put(status_y(), 0, text::fit(text::widen(line, true), COLS));
@@ -377,6 +528,8 @@ class TableViewer
     size_t m_left_col = 0;
     size_t m_cur_row = 0;
     size_t m_cur_col = 0;
+    bool m_has_header = false;
+    std::string m_unknown_key;  // last unrecognized key, shown in the status line
     std::unordered_map<size_t, int> m_width_cache;
 };
 
