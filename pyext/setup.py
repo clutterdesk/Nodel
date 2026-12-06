@@ -38,6 +38,10 @@ class parallel_build_ext(build_ext):
 
 
 nodel_rocksdb = int(os.environ.get('NODEL_PYEXT_ROCKSDB_FOUND', False))
+
+# curses table viewer (nodel.view): on by default except on Windows
+nodel_tview = int(os.environ.get('NODEL_PYEXT_TVIEW', sys.platform != 'win32'))
+nodel_curses = os.environ.get('NODEL_PYEXT_CURSES', 'ncurses' if sys.platform == 'darwin' else 'ncursesw')
 nodel_pyext_include = re.split(r'\s+', os.environ.get('NODEL_PYEXT_INCLUDE'))
 nodel_pyext_lib_path = re.split(r'\s+', os.environ.get('NODEL_PYEXT_LIB_PATH'))
 
@@ -47,7 +51,8 @@ cond_libs = [
     ('cpptrace', 1),
     ('fmt', 1),
     (os.environ.get('NODEL_PYEXT_ZLIB', 'z'), 1),
-    ('rocksdb', nodel_rocksdb)
+    ('rocksdb', nodel_rocksdb),
+    (nodel_curses, nodel_tview)
 ]
 
 setup(
@@ -60,7 +65,8 @@ setup(
             version='0.2',
             url='https://github.com/clutterdesk/Nodel',
             define_macros=[
-                ('PYNODEL_ROCKSDB', nodel_rocksdb)
+                ('PYNODEL_ROCKSDB', nodel_rocksdb),
+                ('PYNODEL_TVIEW', nodel_tview)
             ],
             sources=[
                 'module.cxx', 
@@ -70,7 +76,7 @@ setup(
                 'NodelItemIter.cxx',
                 'NodelTreeIter.cxx',
                 'NodelQuery.cxx'
-            ],
+            ] + (['tview.cxx'] if nodel_tview else []),
             include_dirs=nodel_pyext_include,
             extra_compile_args=[
                 '--std=c++20'

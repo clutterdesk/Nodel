@@ -20,6 +20,10 @@
 #include <nodel/kvdb.hxx>
 #endif
 
+#if PYNODEL_TVIEW == 1
+namespace nodel::python { void view_table(const Object& table); }  // tview.cxx
+#endif
+
 
 using namespace nodel;
 using RefMgr = python::RefMgr;
@@ -971,6 +975,34 @@ static PyObject* mod_native(PyObject* mod, PyObject* arg) {
     }
 }
 
+#if PYNODEL_TVIEW == 1
+constexpr auto table_view_doc =
+"Open an interactive terminal viewer on a list of lists.\n"
+"table_view(table) -> None\n"
+"table - A Nodel list Object, or a Python list, whose elements are rows.\n"
+"Arrow keys move the cursor, PgUp/PgDn/Home/End/g/G jump, and 'q' (or Ctrl-C) quits.\n"
+"The viewer runs on the controlling terminal (/dev/tty), so it does not work in\n"
+"environments without one, such as a Jupyter notebook.";
+
+static PyObject* mod_table_view(PyObject* mod, PyObject* arg) {
+    try {
+        Object table = NodelObject_CheckExact(arg)? ((NodelObject*)arg)->obj: support.to_object(arg);
+        if (PyErr_Occurred()) return NULL;
+        if (table.type() != Object::LIST) {
+            PyErr_Format(PyExc_TypeError, "Expected a list of lists, but found: %s", table.type_name().data());
+            return NULL;
+        }
+        python::view_table(table);
+    } catch (const std::exception& ex) {
+        PyErr_SetString(PyExc_RuntimeError, ex.what());
+        return NULL;
+    }
+    // the viewer exits early when interrupted, so raise KeyboardInterrupt for Ctrl-C
+    if (PyErr_CheckSignals() < 0) return NULL;
+    Py_RETURN_NONE;
+}
+#endif
+
 constexpr auto ref_count_doc = \
 "Returns the reference count of a Nodel Object.\n"
 "Note that this reference count represents the count of references to the underlying\n"
@@ -1163,6 +1195,9 @@ static PyMethodDef nodel_methods[] = {
     {"is_alien",     (PyCFunction)mod_is_alien,            METH_O,        PyDoc_STR(is_alien_doc)},
     {"native",       (PyCFunction)mod_native,              METH_O,        PyDoc_STR(native_doc)},
     {"ref_count",    (PyCFunction)mod_ref_count,           METH_O,        PyDoc_STR(ref_count_doc)},
+#if PYNODEL_TVIEW == 1
+    {"table_view",   (PyCFunction)mod_table_view,          METH_O,        PyDoc_STR(table_view_doc)},
+#endif
     {"use_global_interns",
                      (PyCFunction)mod_use_global_interns,  METH_FASTCALL, PyDoc_STR(use_global_interns_doc)},
     {"using_global_interns",

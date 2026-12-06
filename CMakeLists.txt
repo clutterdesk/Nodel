@@ -235,6 +235,45 @@ add_test(
 
 
 #----------------------------------------------------------------------------
+#-- Table viewer (curses)
+#----------------------------------------------------------------------------
+if (NOT WIN32 AND NOT CMAKE_CROSSCOMPILING)
+    set(CURSES_NEED_WIDE TRUE)
+    find_package(Curses QUIET)
+    if (NOT CURSES_FOUND)
+        # macOS ships wide-character support in the plain ncurses library
+        unset(CURSES_NEED_WIDE)
+        unset(CURSES_INCLUDE_PATH CACHE)
+        find_package(Curses)
+    endif()
+endif()
+
+if (CURSES_FOUND)
+    # library name for the Python extension, e.g. "ncursesw" from /usr/lib/libncursesw.so
+    list(GET CURSES_LIBRARIES 0 _curses_lib)
+    get_filename_component(NODEL_CURSES_LIB_NAME "${_curses_lib}" NAME_WE)
+    string(REGEX REPLACE "^lib" "" NODEL_CURSES_LIB_NAME "${NODEL_CURSES_LIB_NAME}")
+    set(NODEL_PYEXT_TVIEW 1)
+
+    add_executable(nodel_tview tools/tview/main.cxx)
+    target_compile_features(nodel_tview PRIVATE cxx_std_20)
+    target_include_directories(nodel_tview PRIVATE
+        ${Nodel_SOURCE_DIR}
+        ${tsl-ordered-map_SOURCE_DIR}/include
+        ${CURSES_INCLUDE_DIRS}
+    )
+    target_link_libraries(nodel_tview PRIVATE
+        ${CURSES_LIBRARIES}
+        cpptrace::cpptrace
+        fmt::fmt
+        Threads::Threads
+    )
+else()
+    set(NODEL_PYEXT_TVIEW 0)
+    message(STATUS "Curses not found: skipping nodel_tview")
+endif()
+
+#----------------------------------------------------------------------------
 #-- Dump All Vars
 #----------------------------------------------------------------------------
 if (NODEL_DUMP_VARS)
@@ -275,10 +314,11 @@ if (CMAKE_CROSSCOMPILING AND WIN32)
     target_link_directories(nodel_win_python INTERFACE ${win_python_SOURCE_DIR}/tools/libs)
 
     file(GLOB NODEL_PYEXT_SRC ${CMAKE_SOURCE_DIR}/pyext/*.cxx)
+    list(FILTER NODEL_PYEXT_SRC EXCLUDE REGEX "/tview\\.cxx$")  # no curses on Windows
     add_library(nodel_pyext MODULE ${NODEL_PYEXT_SRC})
     set_target_properties(nodel_pyext PROPERTIES OUTPUT_NAME _nodel PREFIX "" SUFFIX ".pyd")
     target_compile_features(nodel_pyext PRIVATE cxx_std_20)
-    target_compile_definitions(nodel_pyext PRIVATE PYNODEL_ROCKSDB=0)
+    target_compile_definitions(nodel_pyext PRIVATE PYNODEL_ROCKSDB=0 PYNODEL_TVIEW=0)
     target_include_directories(nodel_pyext PRIVATE
         ${Nodel_SOURCE_DIR}
         ${tsl-ordered-map_SOURCE_DIR}/include
@@ -363,12 +403,16 @@ else()
                 ${CMAKE_SOURCE_DIR}/pyext/setup.cfg
                 ${CMAKE_SOURCE_DIR}/pyext/src/nodel/__init__.py
                 ${CMAKE_SOURCE_DIR}/pyext/src/nodel/ipython.py
+                ${CMAKE_SOURCE_DIR}/pyext/tview.cxx
+                ${CMAKE_SOURCE_DIR}/nodel/tview/TableViewer.hxx
         COMMAND ${Python3_EXECUTABLE} -m venv ${CMAKE_BINARY_DIR}/venv
         COMMAND ${NODEL_VENV_PYTHON} -m pip install setuptools build
         COMMAND ${CMAKE_COMMAND} -E env
             NODEL_PYEXT_INCLUDE="${NODEL_PYEXT_INCLUDE}"
             NODEL_PYEXT_LIB_PATH="${NODEL_PYEXT_LIB_PATH}"
             NODEL_PYEXT_ROCKSDB_FOUND="${rocksdb_FOUND}"
+            NODEL_PYEXT_TVIEW="${NODEL_PYEXT_TVIEW}"
+            NODEL_PYEXT_CURSES="${NODEL_CURSES_LIB_NAME}"
             NODEL_PYEXT_ZLIB="${NODEL_ZLIB_LIB_NAME}"
             ${NODEL_VENV_PYTHON} -m build
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/pyext/

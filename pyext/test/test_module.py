@@ -34,6 +34,14 @@ class TestModule(unittest.TestCase):
         nd.clear(s)
         self.assertEqual(s, '')
 
+    @unittest.skipUnless(hasattr(nd, 'table_view'), 'built without the curses table viewer')
+    def test_table_view_rejects_non_list(self):
+        # the interactive part needs a terminal, so only argument checking is tested here
+        with self.assertRaises(TypeError):
+            nd.table_view(nd.from_json('{"a": 1}'))
+        with self.assertRaises(TypeError):
+            nd.table_view('not a list')
+
     def test_root(self):
         obj = nd.from_json("{'x': {'y': {'z': 'yep, tea'}}}")
         self.assertEqual(nd.root(obj.x.y.z).x.y.z, 'yep, tea')
