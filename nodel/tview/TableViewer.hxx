@@ -382,20 +382,24 @@ class TableViewer
             case KEY_DOWN:  if (m_cur_row < last_row) ++m_cur_row; break;
             case KEY_LEFT:  if (m_cur_col > 0) --m_cur_col; break;
             case KEY_RIGHT: if (m_cur_col < last_col) ++m_cur_col; break;
+            case KEY_SR:    [[fallthrough]];  // Shift+Up
             case KEY_PPAGE: m_cur_row = m_cur_row > first + page? m_cur_row - page: first; break;
+            case KEY_SF:    [[fallthrough]];  // Shift+Down
             case KEY_NPAGE: m_cur_row = std::min(last_row, m_cur_row + page); break;
+            case KEY_SLEFT: [[fallthrough]];  // Shift+Left
+            case '^':       m_cur_col = 0; break;
+            case KEY_SRIGHT: [[fallthrough]];  // Shift+Right
+            case '$':       m_cur_col = last_col; break;
             case KEY_HOME:  [[fallthrough]];
             case KEY_BEG:   [[fallthrough]];
-            case 0x01:      [[fallthrough]];  // Ctrl-A
-            case '^':       m_cur_col = 0; break;
-            case KEY_END:   [[fallthrough]];
-            case 0x05:      [[fallthrough]];  // Ctrl-E
-            case '$':       m_cur_col = last_col; break;
             case key_ctrl_home: [[fallthrough]];
+            case 0x01:      [[fallthrough]];  // Ctrl-A
             case 'g':       m_cur_row = first; break;
-            case 'h':       set_header(!m_has_header); break;
+            case KEY_END:   [[fallthrough]];
             case key_ctrl_end: [[fallthrough]];
+            case 0x05:      [[fallthrough]];  // Ctrl-E
             case 'G':       m_cur_row = last_row; break;
+            case 'h':       set_header(!m_has_header); break;
             case KEY_RESIZE: break;  // geometry is recomputed on every draw
             default: m_unknown_key = describe_key(ch); return;
         }
@@ -433,6 +437,11 @@ class TableViewer
         for (auto seq : {"\033[F", "\033OF", "\033[4~", "\033[8~"}) define_key(seq, KEY_END);
         for (auto seq : {"\033[1;5H", "\033[7^"}) define_key(seq, key_ctrl_home);
         for (auto seq : {"\033[1;5F", "\033[8^"}) define_key(seq, key_ctrl_end);
+        // Shift+arrows: xterm-style and rxvt-style
+        for (auto seq : {"\033[1;2A", "\033[a"}) define_key(seq, KEY_SR);
+        for (auto seq : {"\033[1;2B", "\033[b"}) define_key(seq, KEY_SF);
+        for (auto seq : {"\033[1;2C", "\033[c"}) define_key(seq, KEY_SRIGHT);
+        for (auto seq : {"\033[1;2D", "\033[d"}) define_key(seq, KEY_SLEFT);
         curs_set(0);
         if (has_colors()) {
             start_color();
@@ -511,7 +520,7 @@ class TableViewer
                            + "  Col " + std::to_string(m_cur_col) + " of " + std::to_string(m_n_cols)
                            + (type.empty()? "": "  [" + type + "]");
         std::string keys = m_unknown_key.empty()
-            ? "arrows/PgUp/PgDn/Home/End/^/$/g/G move  h header  q quit "
+            ? "Home/End rows  Shift+arrows page/cols  h header  q quit "
             : "unknown key: " + m_unknown_key + " ";
         int pad = COLS - (int)status.size() - (int)keys.size();
         std::string line = pad > 0? status + std::string(pad, ' ') + keys: status;
