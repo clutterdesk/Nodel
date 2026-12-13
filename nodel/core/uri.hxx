@@ -102,6 +102,8 @@ void URI::parse(const String& spec) {
         if (match[8].length() > 0) set("path"_key,     match[8].str());
         if (match[9].length() > 0) set("query"_key,    parse_uri_query(match[9].str().substr(1)));
         if (match[10].length() > 0) set("fragment"_key, match[10].str().substr(1));
+    } else {
+        throw NodelException("invalid URI (expected scheme://[user@]host[:port][/path][?query]): " + spec);
     }
 }
 

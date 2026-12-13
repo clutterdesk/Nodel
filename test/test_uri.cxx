@@ -113,8 +113,12 @@ TEST(URI, PathAndQuery) {
  }
 
 TEST(URI, EmptyQuery) {
-    Object obj = URI("http://user@host:1234?");
-    EXPECT_TRUE(obj == nil);
+    EXPECT_THROW(URI("http://user@host:1234?"), NodelException);
+}
+
+TEST(URI, Invalid) {
+    EXPECT_THROW(URI("smb:/user@host?path=/a"), NodelException);
+    EXPECT_THROW(URI("no-scheme"), NodelException);
 }
 
 TEST(URI, EmptyPath) {
