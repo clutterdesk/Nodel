@@ -90,11 +90,12 @@ void TarFile::read(const Object& target) {
 
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
+    auto r_fs = get_fs(target);
 
     try {
-        mp_reader = std::make_shared<tar::TarFileReader>(fpath);
+        mp_reader = std::make_shared<tar::TarFileReader>(r_fs->open_read(fpath));
     } catch (std::exception& exc) {
-        throw NodelException(exc.what());
+        throw NodelException(fs_error_message(r_fs, fpath, exc));
     }
 
     OrderedMap tar_map;
@@ -148,6 +149,7 @@ inline
 void TarFile::write(const Object& target, const Object& cache, const Object& save_options) {
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
+    auto r_fs = get_fs(target);
 
     // The archive is written to a temporary file, which replaces the original
     // once it's complete.  Entries not yet loaded are read from the original
@@ -156,10 +158,9 @@ void TarFile::write(const Object& target, const Object& cache, const Object& sav
     tmp_fpath += ".tmp";
 
     bool committed = false;
-    Finally finally{ [&committed, &tmp_fpath] () {
+    Finally finally{ [&committed, &tmp_fpath, &r_fs] () {
         if (!committed) {
-            std::error_code ec;
-            std::filesystem::remove(tmp_fpath, ec);
+            try { r_fs->remove(tmp_fpath); } catch (...) {}
         }
     }};
 
@@ -167,7 +168,8 @@ void TarFile::write(const Object& target, const Object& cache, const Object& sav
     std::vector<std::pair<Object, std::string>> written;
 
     try {
-        tar::TarFileWriter writer{tmp_fpath, compression(fpath)};
+        auto p_out = r_fs->open_write(tmp_fpath, true);
+        tar::TarFileWriter writer{*p_out, compression(fpath)};
 
         // prime queue
         std::queue<std::pair<OPath, Object>> fifo;
@@ -209,27 +211,28 @@ void TarFile::write(const Object& target, const Object& cache, const Object& sav
         }
 
         writer.close();
+        p_out->close();
     } catch (std::exception& exc) {
-        report_write_error(tmp_fpath.string(), exc.what());
+        report_write_error(r_fs->describe(tmp_fpath), exception_message(exc));
         return;
     }
 
     // replace the original archive
     if (mp_reader) mp_reader->close();
-    std::error_code ec;
-    std::filesystem::rename(tmp_fpath, fpath, ec);
-    if (ec) {
-        report_write_error(fpath.string(), ec.message());
+    try {
+        r_fs->rename(tmp_fpath, fpath);
+    } catch (const FileSystemError& exc) {
+        report_write_error(r_fs->describe(fpath), exception_message(exc));
         return;
     }
     committed = true;
 
     // point the entries at the new archive
     try {
-        mp_reader = std::make_shared<tar::TarFileReader>(fpath);
+        mp_reader = std::make_shared<tar::TarFileReader>(r_fs->open_read(fpath));
     } catch (std::exception& exc) {
         mp_reader.reset();
-        report_write_error(fpath.string(), exc.what());
+        report_write_error(r_fs->describe(fpath), exception_message(exc));
         return;
     }
 
@@ -253,9 +256,10 @@ void impl::TarFileEntry::read(const Object& target) {
     auto r_reg = get_registry(target);
     auto r_ser = r_reg->get_serializer(fpath);
     ASSERT(r_ser);
+    auto desc = get_fs(target)->describe(fpath);
 
     if (!mp_reader) {
-        report_read_error(fpath.string(), "tar entry has not been saved");
+        report_read_error(desc, "tar entry has not been saved");
         return;
     }
 
@@ -266,14 +270,14 @@ void impl::TarFileEntry::read(const Object& target) {
         Object obj = r_ser->read(stream, entry.size);
 
         if (!obj.is_valid()) {
-            report_read_error(fpath.string(), obj.to_str());
+            report_read_error(desc, obj.to_str());
         } else if (!stream.eof() && stream.fail()) {
-            report_read_error(fpath.string(), "istream::fail");
+            report_read_error(desc, "istream::fail");
         } else {
             read_set(target, obj);
         }
     } catch (std::exception& exc) {
-        report_read_error(fpath.string(), exc.what());
+        report_read_error(desc, exc.what());
     }
 }
 

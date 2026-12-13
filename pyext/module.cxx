@@ -20,6 +20,14 @@
 #include <nodel/kvdb.hxx>
 #endif
 
+#if PYNODEL_SFTP == 1
+#include <nodel/sftp.hxx>
+#endif
+
+#if PYNODEL_SMB == 1
+#include <nodel/smb.hxx>
+#endif
+
 #if PYNODEL_TVIEW == 1
 namespace nodel::python { void view_table(const Object& table); }  // tview.cxx
 #endif
@@ -1235,6 +1243,14 @@ PyInit__nodel(void)
 
 #if PYNODEL_ROCKSDB == 1
     nodel::kvdb::configure();
+#endif
+
+#if PYNODEL_SFTP == 1
+    nodel::sftp::configure();
+#endif
+
+#if PYNODEL_SMB == 1
+    nodel::smb::configure();
 #endif
 
     if (PyType_Ready(&NodelObjectType) < 0) return NULL;

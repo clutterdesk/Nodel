@@ -125,6 +125,51 @@ wd = nd.bind("file://?path=.")
 print(list(wd))
 ```
 
+## Network Filesystems (SFTP and SMB)
+The `sftp` and `smb` URI schemes bind a directory on a server, which then behaves like a `file://` directory:
+directories are maps, files with a registered extension (`.json`, `.csv`, `.txt`, `.zip`, `.tar`, `.tgz`) load
+when they are first accessed, and `save()` writes changed files, creates new ones, and deletes removed ones.  As
+with `file://`, the directory is read-only unless the `perm` query parameter says otherwise.
+
+```
+#include <nodel/sftp.hxx>
+#include <nodel/smb.hxx>
+
+nodel::sftp::configure();   // register the "sftp" scheme
+nodel::smb::configure();    // register the "smb" scheme
+
+auto home = nodel::bind("sftp://me@host?path=projects&perm=rw");      // relative to the login directory
+auto logs = nodel::bind("sftp://host:2222/var/log/app");              // absolute path, read-only
+auto docs = nodel::bind("smb://WORK;me@fileserver/share/docs?perm=rw"); // the first path element is the share
+```
+
+| Scheme | URI | Query parameters |
+|--------|-----|------------------|
+| `sftp` | `sftp://[user@]host[:port]/abs/path` or `sftp://[user@]host[:port]?path=rel/path` | `perm`, `throw`, `timeout` (seconds) |
+| `smb`  | `smb://[DOMAIN;user@]host[:port]/share[/path]` or `smb://[DOMAIN;user@]host[:port]?path=share/path` | `perm`, `throw`, `timeout` (seconds), `seal=1` (require encryption) |
+
+Authentication:
+- **SFTP** uses [libssh](https://www.libssh.org), so `~/.ssh/config` applies (host aliases, `User`,
+  `IdentityFile`).  The server's host key must already be in `known_hosts`: connect to it once with `ssh`.
+  Keys come from `ssh-agent` and the key files.  If those fail, a password comes from
+  `sftp::Options::credentials`, if one is set.
+- **SMB** uses [libsmb2](https://github.com/sahlberg/libsmb2) (SMB2/3, message signing enabled).  The password
+  comes from `smb::Options::credentials`.  Without one, it comes from the file named by the `NTLM_USER_FILE`
+  environment variable, whose lines have the form `DOMAIN:USER:PASSWORD`.
+- Passwords are never accepted in URIs.
+
+The connection opens when the bound Object is first used, and is opened again if it's lost.  Files are read
+through seekable remote streams, so opening a `.zip` transfers only its directory and the entries you access.
+A gzip-compressed tar archive is transferred whole.
+
+Both libraries are optional: CMake finds them with `pkg-config` and enables each scheme, its tests, and its
+support in the Python extension, only if its library is found.  Both are LGPL-2.1, so they are always linked
+dynamically.  libssh is available from Homebrew (`brew install libssh`).  libsmb2 is not in Homebrew: build it
+from source with `-DBUILD_SHARED_LIBS=ON`, and add its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`.  The tests
+that need a server are skipped unless `NODEL_TEST_SFTP_URI` or `NODEL_TEST_SMB_URI` is set (see
+`test/test_sftp.cxx`, `test/test_smb.cxx` and `pyext/test/test_net.py`).
+
+## Python Attribute Syntax
 In the Python extension, the keys of map objects can be accessed as if they were *attributes*, for convenience.
 In other words, `map.foo` is the equivalent to `map['foo']`, for any key that is also a valid Python identifier -
 see [Python Attribute Syntax](https://docs.python.org/3/reference/expressions.html#attribute-references).  For

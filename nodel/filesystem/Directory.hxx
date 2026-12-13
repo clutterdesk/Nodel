@@ -4,6 +4,7 @@
 
 #include <nodel/filesystem/Registry.hxx>
 #include <nodel/filesystem/File.hxx>
+#include <nodel/filesystem/FileSystem.hxx>
 
 #include <nodel/support/string.hxx>
 #include <nodel/support/Ref.hxx>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <regex>
+#include <sstream>
 #include <system_error>
 
 #include <fmt/core.h>
@@ -51,27 +53,37 @@ class SubDirectory : public DataSource
 
 
 /////////////////////////////////////////////////////////////////////////////
-/// DataSource to use for filesystem directory
+/// DataSource to use for the root of a filesystem directory tree.
+/// - The FileSystem holds the files: the local filesystem by default, or a
+///   remote one (see nodel/sftp.hxx and nodel/smb.hxx).
 /////////////////////////////////////////////////////////////////////////////
 class Directory : public SubDirectory
 {
   public:
-    Directory(Ref<Registry> r_registry, const std::filesystem::path& path, Origin origin)
-      : SubDirectory(origin), m_path(path) {
+    Directory(Ref<Registry> r_registry, Ref<FileSystem> r_fs, const std::filesystem::path& path, Origin origin)
+      : SubDirectory(origin), mr_fs(r_fs), m_path(path) {
         mr_registry = r_registry;
     }
 
-    Directory(Ref<Registry> r_registry, Origin origin) : Directory(r_registry, {}, origin) {}
+    Directory(Ref<Registry> r_registry, Ref<FileSystem> r_fs, Origin origin)
+      : Directory(r_registry, r_fs, {}, origin) {}
+
+    Directory(Ref<Registry> r_registry, const std::filesystem::path& path, Origin origin)
+      : Directory(r_registry, new LocalFileSystem(), path, origin) {}
+
+    Directory(Ref<Registry> r_registry, Origin origin) : Directory(r_registry, std::filesystem::path{}, origin) {}
 
     DataSource* new_instance(const Object& target, Origin origin) const override {
-        return new Directory(mr_registry, m_path, origin);
+        return new Directory(mr_registry, mr_fs, m_path, origin);
     }
 
     void configure(const Object& uri) override;
 
     std::filesystem::path path() const { return m_path; }
+    Ref<FileSystem> file_system() const { return mr_fs; }
 
   private:
+    Ref<FileSystem> mr_fs;
     std::filesystem::path m_path;
 };
 
@@ -107,6 +119,16 @@ Ref<Registry> get_registry(const Object& obj) {
     if (head_anc.is_empty()) return {};
     auto& head_ds = *(head_anc.data_source<Directory>());
     return head_ds.registry();
+}
+
+/// Returns the FileSystem holding @p obj, or an empty Ref if @p obj is not
+/// attached to a filesystem root.
+inline
+Ref<FileSystem> get_fs(const Object& obj) {
+    auto head_anc = find_fs_root(obj);
+    if (head_anc.is_empty()) return {};
+    auto& head_ds = *(head_anc.data_source<Directory>());
+    return head_ds.file_system();
 }
 
 inline
@@ -152,17 +174,33 @@ Predicate make_regex_filter(String&& regex) {
 }
 
 
+/// Returns an error message that includes a description of the path.
+inline
+std::string fs_error_message(const Ref<FileSystem>& r_fs, const std::filesystem::path& fpath, const std::exception& exc) {
+    std::stringstream ss;
+    ss << exception_message(exc) << " (" << r_fs->describe(fpath) << ')';
+    return ss.str();
+}
+
 inline
 void SubDirectory::read(const Object& target) {
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
-    // TODO: handle directory_iterator failure
-    for (const auto& entry : std::filesystem::directory_iterator(fpath)) {
-        auto fname = entry.path().filename().string();
-        auto p_ds = r_reg->create(target, entry.path(), DataSource::Origin::SOURCE, entry.is_directory());
+    auto r_fs = get_fs(target);
+
+    std::vector<DirEntry> entries;
+    try {
+        entries = r_fs->list_directory(fpath);
+    } catch (const FileSystemError& exc) {
+        report_read_error(fs_error_message(r_fs, fpath, exc));
+        return;
+    }
+
+    for (const auto& entry : entries) {
+        auto p_ds = r_reg->create(target, fpath / entry.name, DataSource::Origin::SOURCE, entry.is_directory);
         if (p_ds != nullptr) {
             p_ds->set_options(options());
-            read_set(target, fname, p_ds);
+            read_set(target, entry.name, p_ds);
         }
     }
 }
@@ -179,10 +217,15 @@ inline
 void SubDirectory::write(const Object& target, const Object& cache, const Object&) {
     auto fpath = require_path(target);
     auto r_reg = get_registry(target);
+    auto r_fs = get_fs(target);
 
     // create, if necessary
-    if (!std::filesystem::exists(fpath)) {
-        std::filesystem::create_directory(fpath);
+    try {
+        if (!r_fs->status(fpath).exists)
+            r_fs->create_directory(fpath);
+    } catch (const FileSystemError& exc) {
+        report_write_error(fs_error_message(r_fs, fpath, exc));
+        return;
     }
 
     // apply correct data-source to new files/directories
@@ -212,19 +255,23 @@ void SubDirectory::write(const Object& target, const Object& cache, const Object
 
     // find deleted files and directories
     std::vector<std::filesystem::path> deleted;
-    for (const auto& entry : std::filesystem::directory_iterator(fpath)) {
-        auto fname = entry.path().filename().string();
-        if (cache.get(fname) == nil)
-            deleted.push_back(entry.path());
+    try {
+        for (const auto& entry : r_fs->list_directory(fpath)) {
+            if (cache.get(entry.name) == nil)
+                deleted.push_back(fpath / entry.name);
+        }
+    } catch (const FileSystemError& exc) {
+        report_write_error(fs_error_message(r_fs, fpath, exc));
+        return;
     }
 
     // perform deletes
-    std::vector<std::filesystem::path> failed_deletes;
     for (auto& deleted : deleted) {
-//        DEBUG("Removing directory: {}", deleted.string());
-        std::error_code ec;
-        std::filesystem::remove_all(deleted, ec);
-        if (ec) report_write_error(ec.message());
+        try {
+            r_fs->remove_all(deleted);
+        } catch (const FileSystemError& exc) {
+            report_write_error(fs_error_message(r_fs, deleted, exc));
+        }
     }
 }
 
@@ -252,6 +299,8 @@ void Directory::configure(const Object& uri) {
     if (query_path.size() > 0)
         path = uri.get("query.path"_path);
     if (path != nil) m_path = path.to_str();
+
+    mr_fs->configure(uri, m_path);
 }
 
 } // namespace filesystem

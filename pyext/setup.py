@@ -39,6 +39,10 @@ class parallel_build_ext(build_ext):
 
 nodel_rocksdb = int(os.environ.get('NODEL_PYEXT_ROCKSDB_FOUND', False))
 
+# network filesystems: "sftp" (libssh) and "smb" (libsmb2), linked dynamically
+nodel_sftp = int(os.environ.get('NODEL_PYEXT_SFTP_FOUND') or 0)
+nodel_smb = int(os.environ.get('NODEL_PYEXT_SMB_FOUND') or 0)
+
 # curses table viewer (nodel.view): on by default except on Windows
 nodel_tview = int(os.environ.get('NODEL_PYEXT_TVIEW', sys.platform != 'win32'))
 nodel_curses = os.environ.get('NODEL_PYEXT_CURSES', 'ncurses' if sys.platform == 'darwin' else 'ncursesw')
@@ -52,6 +56,8 @@ cond_libs = [
     ('fmt', 1),
     (os.environ.get('NODEL_PYEXT_ZLIB', 'z'), 1),
     ('rocksdb', nodel_rocksdb),
+    ('ssh', nodel_sftp),
+    ('smb2', nodel_smb),
     (nodel_curses, nodel_tview)
 ]
 
@@ -66,7 +72,9 @@ setup(
             url='https://github.com/clutterdesk/Nodel',
             define_macros=[
                 ('PYNODEL_ROCKSDB', nodel_rocksdb),
-                ('PYNODEL_TVIEW', nodel_tview)
+                ('PYNODEL_TVIEW', nodel_tview),
+                ('PYNODEL_SFTP', nodel_sftp),
+                ('PYNODEL_SMB', nodel_smb)
             ],
             sources=[
                 'module.cxx', 

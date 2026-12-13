@@ -160,6 +160,29 @@ if (rocksdb_FOUND)
     endif()
 endif()
 
+#----------------------------------------------------------------------------
+# Optional Dependencies: libssh ("sftp" scheme) and libsmb2 ("smb" scheme)
+# - Both are LGPL-2.1, so they are always linked dynamically.
+# - Set PKG_CONFIG_PATH to find copies outside the default search path.
+#----------------------------------------------------------------------------
+if (NOT CMAKE_CROSSCOMPILING)
+    find_package(PkgConfig QUIET)
+endif()
+if (PkgConfig_FOUND)
+    pkg_check_modules(LIBSSH IMPORTED_TARGET libssh)
+    pkg_check_modules(LIBSMB2 IMPORTED_TARGET libsmb2)
+endif()
+if (LIBSSH_FOUND)
+    message(STATUS "libssh ${LIBSSH_VERSION}: enabling the sftp scheme")
+else()
+    message(STATUS "libssh not found: the sftp scheme is disabled")
+endif()
+if (LIBSMB2_FOUND)
+    message(STATUS "libsmb2 ${LIBSMB2_VERSION}: enabling the smb scheme")
+else()
+    message(STATUS "libsmb2 not found: the smb scheme is disabled")
+endif()
+
 
 #----------------------------------------------------------------------------
 #-- Nodel Unit Test
@@ -191,6 +214,14 @@ if (rocksdb_FOUND)
     set(NODEL_TEST_SRC ${NODEL_TEST_SRC} ${NODEL_TEST_SRC_ROCKSDB})
 endif()
 
+if (LIBSSH_FOUND)
+    list(APPEND NODEL_TEST_SRC test/test_sftp.cxx)
+endif()
+
+if (LIBSMB2_FOUND)
+    list(APPEND NODEL_TEST_SRC test/test_smb.cxx)
+endif()
+
 find_package(Threads REQUIRED)
 
 add_executable(nodel_test ${NODEL_TEST_SRC})
@@ -202,6 +233,14 @@ endif()
 if (rocksdb_FOUND)
     target_include_directories(nodel_test PRIVATE ${ROCKSDB_INCLUDE})
     target_link_libraries(nodel_test PRIVATE RocksDB::rocksdb)
+endif()
+
+if (LIBSSH_FOUND)
+    target_link_libraries(nodel_test PRIVATE PkgConfig::LIBSSH)
+endif()
+
+if (LIBSMB2_FOUND)
+    target_link_libraries(nodel_test PRIVATE PkgConfig::LIBSMB2)
 endif()
 
 target_include_directories(nodel_test PRIVATE
@@ -390,6 +429,22 @@ else()
         set(NODEL_PYEXT_LIB_PATH ${NODEL_PYEXT_LIB_PATH} ${ROCKSDB_LIB_PATH})
     endif()
 
+    if (LIBSSH_FOUND)
+        list(APPEND NODEL_PYEXT_INCLUDE ${LIBSSH_INCLUDE_DIRS})
+        list(APPEND NODEL_PYEXT_LIB_PATH ${LIBSSH_LIBRARY_DIRS})
+        set(NODEL_PYEXT_SFTP 1)
+    else()
+        set(NODEL_PYEXT_SFTP 0)
+    endif()
+
+    if (LIBSMB2_FOUND)
+        list(APPEND NODEL_PYEXT_INCLUDE ${LIBSMB2_INCLUDE_DIRS})
+        list(APPEND NODEL_PYEXT_LIB_PATH ${LIBSMB2_LIBRARY_DIRS})
+        set(NODEL_PYEXT_SMB 1)
+    else()
+        set(NODEL_PYEXT_SMB 0)
+    endif()
+
     if (WIN32)
         set(NODEL_VENV_PYTHON ${CMAKE_BINARY_DIR}/venv/Scripts/python.exe)
     else()
@@ -411,6 +466,8 @@ else()
             NODEL_PYEXT_INCLUDE="${NODEL_PYEXT_INCLUDE}"
             NODEL_PYEXT_LIB_PATH="${NODEL_PYEXT_LIB_PATH}"
             NODEL_PYEXT_ROCKSDB_FOUND="${rocksdb_FOUND}"
+            NODEL_PYEXT_SFTP_FOUND="${NODEL_PYEXT_SFTP}"
+            NODEL_PYEXT_SMB_FOUND="${NODEL_PYEXT_SMB}"
             NODEL_PYEXT_TVIEW="${NODEL_PYEXT_TVIEW}"
             NODEL_PYEXT_CURSES="${NODEL_CURSES_LIB_NAME}"
             NODEL_PYEXT_ZLIB="${NODEL_ZLIB_LIB_NAME}"

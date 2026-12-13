@@ -33,6 +33,16 @@ class NodelException : public BASE_EXCEPTION
     NodelException() : NodelException{""} {}
 };
 
+/// Returns the message of @p exc, without the stack trace that what()
+/// includes when cpptrace is available.
+inline
+std::string exception_message(const std::exception& exc) {
+#if __has_include("cpptrace/cpptrace.hpp")
+    if (auto p_exc = dynamic_cast<const cpptrace::exception*>(&exc)) return p_exc->message();
+#endif
+    return exc.what();
+}
+
 
 class Assert : public BASE_EXCEPTION
 {

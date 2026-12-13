@@ -495,3 +495,453 @@ TEST(Filesystem, TooManyPathsInURI) {
     }
 }
 
+
+
+//////////////////////////////////////////////////////////////////////////////
+// FileSystem abstraction, exercised with an in-memory FileSystem
+//////////////////////////////////////////////////////////////////////////////
+
+#include <nodel/filesystem/RemoteStream.hxx>
+
+#include <cstring>
+#include <map>
+
+namespace {
+
+/// The files of a MemoryFileSystem, shared with its open files like a connection.
+struct MemStore
+{
+    struct Node { bool is_dir = false; std::string data; };
+
+    void put(const std::string& key, const std::string& data) { nodes[key] = Node{false, data}; }
+    void mkdir(const std::string& key) { nodes[key] = Node{true, {}}; }
+    bool has(const std::string& key) const { return nodes.find(key) != nodes.end(); }
+    const std::string& data(const std::string& key) const { return nodes.at(key).data; }
+
+    std::map<std::string, Node> nodes;
+    size_t max_io = 0;        ///< if not 0, the most bytes moved by one pread or pwrite
+    bool fail_read = false;   ///< inject pread failures
+    bool fail_write = false;  ///< inject pwrite failures
+    size_t open_files = 0;
+};
+
+class MemFile : public RemoteFile
+{
+  public:
+    MemFile(const std::shared_ptr<MemStore>& p_store, const std::string& key) : mp_store{p_store}, m_key{key} {
+        ++mp_store->open_files;
+    }
+
+    ~MemFile() override { if (!m_closed) --mp_store->open_files; }
+
+    size_t pread(uint64_t offset, char* buf, size_t size) override {
+        if (mp_store->fail_read) throw FileSystemError("injected read failure");
+        auto& data = mp_store->nodes.at(m_key).data;
+        if (offset >= data.size()) return 0;
+        size_t count = std::min<size_t>(size, data.size() - offset);
+        if (mp_store->max_io > 0) count = std::min(count, mp_store->max_io);
+        std::memcpy(buf, data.data() + offset, count);
+        return count;
+    }
+
+    size_t pwrite(uint64_t offset, const char* buf, size_t size) override {
+        if (mp_store->fail_write) throw FileSystemError("injected write failure");
+        auto& data = mp_store->nodes.at(m_key).data;
+        size_t count = size;
+        if (mp_store->max_io > 0) count = std::min(count, mp_store->max_io);
+        if (data.size() < offset + count) data.resize(offset + count);
+        std::memcpy(data.data() + offset, buf, count);
+        return count;
+    }
+
+    void close() override {
+        if (!m_closed) --mp_store->open_files;
+        m_closed = true;
+    }
+
+  private:
+    std::shared_ptr<MemStore> mp_store;
+    std::string m_key;
+    bool m_closed = false;
+};
+
+/// A FileSystem held in memory, which reads and writes through RemoteFile,
+/// like the network FileSystems.
+class MemoryFileSystem : public FileSystem
+{
+  public:
+    MemoryFileSystem(const std::shared_ptr<MemStore>& p_store, size_t buf_size) : mp_store{p_store}, m_buf_size{buf_size} {}
+
+    std::vector<DirEntry> list_directory(const path& dir) override {
+        auto key = dir.generic_string();
+        if (!is_dir(key)) throw FileSystemError("No such directory");
+        std::vector<DirEntry> entries;
+        for (auto& [name, node] : mp_store->nodes) {
+            path fpath{name};
+            if (name != key && fpath.parent_path().generic_string() == key)
+                entries.push_back({fpath.filename().string(), node.is_dir});
+        }
+        return entries;
+    }
+
+    FileStatus status(const path& p) override {
+        auto it = mp_store->nodes.find(p.generic_string());
+        if (it == mp_store->nodes.end()) return {};
+        return {true, it->second.is_dir, it->second.data.size()};
+    }
+
+    std::unique_ptr<InputFile> open_read(const path& p) override {
+        auto key = p.generic_string();
+        auto it = mp_store->nodes.find(key);
+        if (it == mp_store->nodes.end() || it->second.is_dir) throw FileSystemError("No such file");
+        return std::make_unique<RemoteInputFile>(std::make_unique<MemFile>(mp_store, key), it->second.data.size(), m_buf_size);
+    }
+
+    std::unique_ptr<OutputFile> open_write(const path& p, bool) override {
+        auto key = p.generic_string();
+        if (!is_dir(p.parent_path().generic_string())) throw FileSystemError("No such directory");
+        if (is_dir(key)) throw FileSystemError("Is a directory");
+        mp_store->put(key, "");
+        return std::make_unique<RemoteOutputFile>(std::make_unique<MemFile>(mp_store, key), m_buf_size);
+    }
+
+    void create_directory(const path& p) override {
+        auto key = p.generic_string();
+        if (!is_dir(p.parent_path().generic_string())) throw FileSystemError("No such directory");
+        if (mp_store->has(key) && !is_dir(key)) throw FileSystemError("File exists");
+        mp_store->mkdir(key);
+    }
+
+    void remove(const path& p) override {
+        auto key = p.generic_string();
+        if (is_dir(key) && !list_directory(p).empty()) throw FileSystemError("Directory not empty");
+        mp_store->nodes.erase(key);
+    }
+
+    void remove_all(const path& p) override {
+        auto key = p.generic_string();
+        auto prefix = key + '/';
+        std::erase_if(mp_store->nodes, [&] (auto& item) {
+            return item.first == key || item.first.starts_with(prefix);
+        });
+    }
+
+    void rename(const path& from, const path& to) override {
+        auto from_key = from.generic_string();
+        auto it = mp_store->nodes.find(from_key);
+        if (it == mp_store->nodes.end()) throw FileSystemError("No such file");
+        auto node = it->second;
+        mp_store->nodes.erase(it);
+        mp_store->nodes[to.generic_string()] = node;
+    }
+
+    std::string describe(const path& p) const override { return "mem://" + p.generic_string(); }
+
+  private:
+    bool is_dir(const std::string& key) const {
+        auto it = mp_store->nodes.find(key);
+        return it != mp_store->nodes.end() && it->second.is_dir;
+    }
+
+    std::shared_ptr<MemStore> mp_store;
+    size_t m_buf_size;
+};
+
+std::string read_local_file(const std::filesystem::path& fpath) {
+    std::ifstream f_in{fpath, std::ios::in | std::ios::binary};
+    return {std::istreambuf_iterator<char>(f_in), std::istreambuf_iterator<char>()};
+}
+
+/// Returns a store holding a copy of some of the files in test_data, under "/mem/root",
+/// which does not exist on the local filesystem.  Small buffers and I/O sizes exercise
+/// buffer boundaries.
+std::shared_ptr<MemStore> make_mem_store(size_t max_io = 5) {
+    auto test_data = std::filesystem::current_path() / "test_data";
+    auto p_store = std::make_shared<MemStore>();
+    p_store->max_io = max_io;
+    p_store->mkdir("/");
+    p_store->mkdir("/mem");
+    p_store->mkdir("/mem/root");
+    p_store->mkdir("/mem/root/more");
+    for (auto name : {"example.json", "example.txt", "example.csv", "example.zip", "example.tgz", "more/example.csv"})
+        p_store->put(std::string{"/mem/root/"} + name, read_local_file(test_data / name));
+    return p_store;
+}
+
+Object mem_root(const std::shared_ptr<MemStore>& p_store, size_t buf_size = 7) {
+    return new Directory(new Registry{default_registry()}, new MemoryFileSystem(p_store, buf_size),
+                         "/mem/root", DataSource::Origin::SOURCE);
+}
+
+} // namespace
+
+
+TEST(MemFs, ReadFiles) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    EXPECT_TRUE(is_dir(root));
+    EXPECT_EQ(root.size(), 6UL);
+    EXPECT_TRUE(is_dir(root.get("more"_key)));
+    EXPECT_EQ(root.get("['example.json'].teas[0]"_path), "Assam");
+    EXPECT_TRUE(root.get("example.txt"_key).as<String>().find("boring") != std::string::npos);
+    EXPECT_EQ(root.get("['example.csv'][7][2]"_path), "Peg");
+    EXPECT_EQ(root.get("more['example.csv'][-1][-1]"_path), "andrew43514@gmail.comField Tags");
+    EXPECT_EQ(filesystem::path(root.get("more['example.csv']"_path)).generic_string(), "/mem/root/more/example.csv");
+    EXPECT_EQ(p_store->open_files, 0UL);
+}
+
+TEST(MemFs, ReadArchives) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    auto zip = root.get("example.zip"_key);
+    EXPECT_EQ(zip.size(), 4UL);
+    EXPECT_EQ(zip.get("['example.csv'][0][0]"_path), "G46VLEQFV6ZYO9GV");
+    EXPECT_EQ(zip.get("['example.json']['teas'][0]"_path), "Assam");
+    EXPECT_EQ(zip.get("more['example.csv'][0][0]"_path), "ONVKX941PP5IYUYN");
+
+    // the same tests as Tar.Read, on the compressed archive
+    auto local = new Directory(new Registry{default_registry()}, std::filesystem::current_path() / "test_data",
+                               DataSource::Origin::SOURCE);
+    Object local_root = local;
+    auto tgz = root.get("example.tgz"_key);
+    auto local_tgz = local_root.get("example.tgz"_key);
+    EXPECT_EQ(tgz.size(), local_tgz.size());
+    EXPECT_EQ(tgz.to_json(), local_tgz.to_json());
+}
+
+TEST(MemFs, SaveNewFilesAndDirectories) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    root.set("tmp"_key, "{'tea.json': {'name': 'Assam'}, 'sub': {'tea.txt': 'FTGFOP'}}"_json);
+    root.save();
+
+    EXPECT_TRUE(p_store->has("/mem/root/tmp"));
+    EXPECT_TRUE(p_store->has("/mem/root/tmp/sub"));
+    EXPECT_EQ(p_store->data("/mem/root/tmp/sub/tea.txt"), "FTGFOP");
+    EXPECT_EQ(p_store->data("/mem/root/tmp/tea.json"), R"({"name": "Assam"})");
+    EXPECT_FALSE(std::filesystem::exists("/mem"));
+
+    Object root_2 = mem_root(p_store);
+    EXPECT_EQ(root_2.get("tmp['tea.json'].name"_path), "Assam");
+    EXPECT_EQ(root_2.get("tmp.sub['tea.txt']"_path), "FTGFOP");
+    EXPECT_EQ(p_store->open_files, 0UL);
+}
+
+TEST(MemFs, UpdateFile) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    root.set("['example.json'].favorite"_path, "Darjeeling");
+    root.save();
+
+    Object root_2 = mem_root(p_store);
+    EXPECT_EQ(root_2.get("['example.json'].favorite"_path), "Darjeeling");
+    EXPECT_EQ(root_2.get("['example.json'].teas[1]"_path), "Oolong");
+}
+
+TEST(MemFs, DeleteOnSave) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    root.del("more"_key);
+    root.del("example.txt"_key);
+    root.save();
+
+    EXPECT_FALSE(p_store->has("/mem/root/more"));
+    EXPECT_FALSE(p_store->has("/mem/root/more/example.csv"));
+    EXPECT_FALSE(p_store->has("/mem/root/example.txt"));
+    EXPECT_TRUE(p_store->has("/mem/root/example.json"));
+
+    Object root_2 = mem_root(p_store);
+    EXPECT_EQ(root_2.size(), 4UL);
+}
+
+TEST(MemFs, ZipRoundTrip) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    Object content{Object::OMAP};
+    content.set("tmp['some.json']"_path, "{'tea': 'Assam'}"_json);
+    content.set("other.txt"_key, "Oolong");
+    root.set("tmp.zip"_key, content);
+    root.save();
+    EXPECT_TRUE(p_store->has("/mem/root/tmp.zip"));
+    EXPECT_FALSE(p_store->has("/mem/root/tmp.zip.tmp"));
+
+    // update one entry, so the other is copied from the original archive
+    Object root_2 = mem_root(p_store);
+    root_2.set("['tmp.zip']['other.txt']"_path, "Ceylon");
+    root_2.save();
+
+    Object root_3 = mem_root(p_store);
+    EXPECT_EQ(root_3.get("['tmp.zip'].tmp['some.json'].tea"_path), "Assam");
+    EXPECT_EQ(root_3.get("['tmp.zip']['other.txt']"_path), "Ceylon");
+    EXPECT_FALSE(p_store->has("/mem/root/tmp.zip.tmp"));
+}
+
+TEST(MemFs, TarRoundTrip) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    Object content{Object::OMAP};
+    content.set("tmp['some.json']"_path, "{'tea': 'Assam'}"_json);
+    content.set("other.txt"_key, "Oolong");
+    root.set("tmp.tgz"_key, content);
+    root.save();
+    EXPECT_TRUE(p_store->has("/mem/root/tmp.tgz"));
+    EXPECT_EQ((unsigned char)p_store->data("/mem/root/tmp.tgz")[0], 0x1f);  // gzip magic
+
+    Object root_2 = mem_root(p_store);
+    root_2.set("['tmp.tgz']['other.txt']"_path, "Ceylon");
+    root_2.save();
+
+    Object root_3 = mem_root(p_store);
+    EXPECT_EQ(root_3.get("['tmp.tgz'].tmp['some.json'].tea"_path), "Assam");
+    EXPECT_EQ(root_3.get("['tmp.tgz']['other.txt']"_path), "Ceylon");
+    EXPECT_FALSE(p_store->has("/mem/root/tmp.tgz.tmp"));
+}
+
+TEST(MemFs, ReadError) {
+    auto p_store = make_mem_store();
+    p_store->fail_read = true;
+    Object root = mem_root(p_store);
+    try {
+        root.get("['example.json'].teas"_path);
+        FAIL();
+    } catch (const NodelException& exc) {
+        EXPECT_EQ(exception_message(exc), "injected read failure (mem:///mem/root/example.json)");
+    }
+}
+
+TEST(MemFs, ReadErrorNoThrow) {
+    auto p_store = make_mem_store();
+    DataSource::Options options;
+    options.throw_read_error = false;
+    options.quiet_read = true;
+    auto p_ds = new Directory(new Registry{default_registry()}, new MemoryFileSystem(p_store, 7),
+                              "/mem/root", DataSource::Origin::SOURCE);
+    p_ds->set_options(options);
+    Object root = p_ds;
+    auto json = root.get("example.json"_key);
+    p_store->fail_read = true;
+    EXPECT_FALSE(json.is_valid());
+}
+
+TEST(MemFs, MissingDirectory) {
+    auto p_store = make_mem_store();
+    Object root = new Directory(new Registry{default_registry()}, new MemoryFileSystem(p_store, 7),
+                                "/mem/missing", DataSource::Origin::SOURCE);
+    EXPECT_THROW(root.size(), NodelException);
+}
+
+TEST(MemFs, WriteError) {
+    auto p_store = make_mem_store();
+    Object root = mem_root(p_store);
+    root.set("new.txt"_key, std::string(100, 'x'));
+    p_store->fail_write = true;
+    try {
+        root.save();
+        FAIL();
+    } catch (const NodelException& exc) {
+        EXPECT_EQ(exception_message(exc), "injected write failure (mem:///mem/root/new.txt)");
+    }
+    EXPECT_EQ(p_store->open_files, 0UL);
+}
+
+TEST(MemFs, BindScheme) {
+    auto p_store = make_mem_store();
+    register_uri_scheme("memtest", [p_store] (const URI&, DataSource::Origin origin) -> DataSource* {
+        return new Directory(new Registry{default_registry()}, new MemoryFileSystem(p_store, 7), origin);
+    });
+    Finally finally{ [] () { remove_uri_scheme("memtest"); } };
+
+    Object root = bind("memtest://?path=/mem/root&perm=rw"_uri);
+    EXPECT_EQ(root.get("['example.json'].favorite"_path), "Assam");
+    root.set("new.txt"_key, "tea");
+    root.save();
+    EXPECT_EQ(p_store->data("/mem/root/new.txt"), "tea");
+
+    Object read_only = bind("memtest:///mem/root"_uri);
+    EXPECT_EQ(read_only.get("new.txt"_key), "tea");
+    EXPECT_THROW(read_only.set("other.txt"_key, "tea"), WriteProtect);
+}
+
+
+TEST(RemoteStream, SeekAndRead) {
+    std::string data;
+    for (int i = 0; i < 1000; ++i) data.push_back(char('a' + (i * 7) % 26));
+    auto p_store = std::make_shared<MemStore>();
+    p_store->max_io = 5;
+    p_store->put("f", data);
+
+    RemoteInputFile in{std::make_unique<MemFile>(p_store, "f"), data.size(), 16};
+    EXPECT_EQ(in.size(), 1000UL);
+
+    std::string all{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(all, data);
+
+    for (std::streamoff pos : {0, 3, 15, 16, 17, 500, 999, 100, 2, 998}) {
+        in.clear();
+        in.seekg(pos);
+        char buf[40];
+        in.read(buf, sizeof(buf));
+        auto count = in.gcount();
+        EXPECT_EQ(std::string(buf, (size_t)count), data.substr((size_t)pos, sizeof(buf))) << pos;
+    }
+
+    in.clear();
+    in.seekg(-10, std::ios::end);
+    EXPECT_EQ(in.tellg(), std::streampos(990));
+    std::string tail{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    EXPECT_EQ(tail, data.substr(990));
+
+    in.clear();
+    in.seekg(20);
+    in.seekg(5, std::ios::cur);
+    EXPECT_EQ(in.tellg(), std::streampos(25));
+    EXPECT_EQ(in.get(), data[25]);
+
+    in.clear();
+    in.seekg(2000);
+    EXPECT_EQ(in.get(), std::char_traits<char>::eof());
+    EXPECT_TRUE(in.eof());
+    EXPECT_FALSE(in.bad());
+}
+
+TEST(RemoteStream, ReadError) {
+    auto p_store = std::make_shared<MemStore>();
+    p_store->put("f", "some data");
+    p_store->fail_read = true;
+    RemoteInputFile in{std::make_unique<MemFile>(p_store, "f"), 9, 16};
+    char buf[4];
+    in.read(buf, 4);
+    EXPECT_TRUE(in.bad());
+    EXPECT_EQ(in.error_message(), "injected read failure");
+}
+
+TEST(RemoteStream, Write) {
+    std::string data;
+    for (int i = 0; i < 1000; ++i) data.push_back(char('a' + (i * 7) % 26));
+    auto p_store = std::make_shared<MemStore>();
+    p_store->max_io = 5;
+    p_store->put("f", "");
+    {
+        RemoteOutputFile out{std::make_unique<MemFile>(p_store, "f"), 16};
+        out << data.substr(0, 3);
+        out.write(data.data() + 3, 400);
+        for (size_t i = 403; i < data.size(); ++i) out.put(data[i]);
+        out.close();
+    }
+    EXPECT_EQ(p_store->data("f"), data);
+    EXPECT_EQ(p_store->open_files, 0UL);
+}
+
+TEST(RemoteStream, WriteError) {
+    auto p_store = std::make_shared<MemStore>();
+    p_store->put("f", "");
+    RemoteOutputFile out{std::make_unique<MemFile>(p_store, "f"), 16};
+    out << "tea";
+    p_store->fail_write = true;
+    try {
+        out.close();
+        FAIL();
+    } catch (const FileSystemError& exc) {
+        EXPECT_EQ(exception_message(exc), "injected write failure");
+    }
+}
