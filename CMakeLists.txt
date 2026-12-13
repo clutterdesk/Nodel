@@ -19,6 +19,11 @@ option(NODEL_DUMP_VARS "Print all CMake variables at configure time" OFF)
 
 include(FetchContent)
 
+# Give files extracted from a URL download the time of extraction
+if (POLICY CMP0135)
+    cmake_policy(SET CMP0135 NEW)
+endif()
+
 #----------------------------------------------------------------------------
 # Dependency: cpptrace
 #----------------------------------------------------------------------------
@@ -164,10 +169,14 @@ endif()
 # Optional Dependencies: libssh ("sftp" scheme) and libsmb2 ("smb" scheme)
 # - Both are LGPL-2.1, so they are always linked dynamically.
 # - Set PKG_CONFIG_PATH to find copies outside the default search path.
+# - libssh is fetched and built, as a shared library, if it is not installed.
+#   Its crypto library, mbedTLS (Apache-2.0), is fetched with it and linked
+#   statically into it.  Set NODEL_FETCH_LIBSSH=OFF to prevent this.
 # - libsmb2 must be version 6.0.0 or later.  It is fetched and built, as a
 #   shared library, if it is not installed, or the installed copy is older
 #   (Homebrew doesn't have it).  Set NODEL_FETCH_LIBSMB2=OFF to prevent this.
 #----------------------------------------------------------------------------
+option(NODEL_FETCH_LIBSSH "Fetch and build libssh if it is not installed" ON)
 option(NODEL_FETCH_LIBSMB2 "Fetch and build libsmb2 if it is not installed" ON)
 
 if (NOT CMAKE_CROSSCOMPILING)
@@ -176,6 +185,101 @@ endif()
 if (PkgConfig_FOUND)
     pkg_check_modules(LIBSSH IMPORTED_TARGET libssh)
     pkg_check_modules(LIBSMB2 IMPORTED_TARGET libsmb2>=6.0.0)
+endif()
+
+set(NODEL_LIBSSH_DEPENDS "")
+set(NODEL_LIBSSH_RPATH "")
+if (LIBSSH_FOUND)
+    set(NODEL_LIBSSH_TARGET PkgConfig::LIBSSH)
+elseif (NODEL_FETCH_LIBSSH AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+    set(NODEL_LIBSSH_VERSION 0.12.2)
+    set(NODEL_MBEDTLS_VERSION 3.6.8)
+    message(STATUS "libssh: not installed, fetching ${NODEL_LIBSSH_VERSION} with mbedTLS ${NODEL_MBEDTLS_VERSION}")
+    FetchContent_Declare(
+      mbedtls
+      URL      https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-${NODEL_MBEDTLS_VERSION}/mbedtls-${NODEL_MBEDTLS_VERSION}.tar.bz2
+      URL_HASH SHA256=bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b
+    )
+    FetchContent_Declare(
+      libssh
+      URL      https://www.libssh.org/files/0.12/libssh-${NODEL_LIBSSH_VERSION}.tar.xz
+      URL_HASH SHA256=49560f677d96e3706a904ac2de1116e25f3680937d51e5c92198fcba4a1c1e9f
+    )
+
+    # As for libsmb2 (below), policy CMP0077 lets these normal variables
+    # set the options of mbedTLS and libssh without creating cache entries.
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+
+    # mbedTLS: a static library, compiled for linking into libssh's, with
+    # threading enabled, as libssh requires.  The configuration header is a
+    # public compile definition of the mbedTLS targets, so libssh sees it.
+    set(MBEDTLS_USER_CONFIG_FILE ${CMAKE_SOURCE_DIR}/cmake/mbedtls_user_config.h CACHE FILEPATH "" FORCE)
+    mark_as_advanced(MBEDTLS_USER_CONFIG_FILE)
+    set(LINK_WITH_PTHREAD ON)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    set(ENABLE_PROGRAMS OFF)
+    set(ENABLE_TESTING OFF)
+    set(MBEDTLS_FATAL_WARNINGS OFF)
+    set(USE_SHARED_MBEDTLS_LIBRARY OFF)
+    set(USE_STATIC_MBEDTLS_LIBRARY ON)
+    FetchContent_MakeAvailable(mbedtls)
+
+    # libssh: a shared library, client only.  Its FindMbedTLS module looks
+    # for an installed mbedTLS, so its results are given ahead of time: the
+    # headers and the targets of the fetched copy.  find_path and
+    # find_library keep a result that is already set.
+    set(MBEDTLS_INCLUDE_DIR ${mbedtls_SOURCE_DIR}/include CACHE PATH "" FORCE)
+    set(MBEDTLS_SSL_LIBRARY MbedTLS::mbedtls CACHE STRING "" FORCE)
+    set(MBEDTLS_CRYPTO_LIBRARY MbedTLS::mbedcrypto CACHE STRING "" FORCE)
+    set(MBEDTLS_X509_LIBRARY MbedTLS::mbedx509 CACHE STRING "" FORCE)
+    mark_as_advanced(MBEDTLS_INCLUDE_DIR MBEDTLS_SSL_LIBRARY MBEDTLS_CRYPTO_LIBRARY MBEDTLS_X509_LIBRARY)
+    set(BUILD_SHARED_LIBS ON)
+    set(WITH_MBEDTLS ON)
+    set(WITH_SERVER OFF)
+    set(WITH_GSSAPI OFF)
+    set(WITH_ZLIB OFF)
+    set(WITH_PCAP OFF)
+    set(WITH_NACL OFF)
+    set(WITH_EXAMPLES OFF)
+    set(WITH_SYMBOL_VERSIONING OFF)
+    set(UNIT_TESTING OFF)
+    set(CLIENT_TESTING OFF)
+    set(SERVER_TESTING OFF)
+    FetchContent_MakeAvailable(libssh)
+
+    unset(CMAKE_POLICY_DEFAULT_CMP0077)
+    unset(LINK_WITH_PTHREAD)
+    unset(CMAKE_POSITION_INDEPENDENT_CODE)
+    unset(ENABLE_PROGRAMS)
+    unset(ENABLE_TESTING)
+    unset(MBEDTLS_FATAL_WARNINGS)
+    unset(USE_SHARED_MBEDTLS_LIBRARY)
+    unset(USE_STATIC_MBEDTLS_LIBRARY)
+    unset(BUILD_SHARED_LIBS)
+    unset(WITH_MBEDTLS)
+    unset(WITH_SERVER)
+    unset(WITH_GSSAPI)
+    unset(WITH_ZLIB)
+    unset(WITH_PCAP)
+    unset(WITH_NACL)
+    unset(WITH_EXAMPLES)
+    unset(WITH_SYMBOL_VERSIONING)
+    unset(UNIT_TESTING)
+    unset(CLIENT_TESTING)
+    unset(SERVER_TESTING)
+
+    # libssh's public headers include the generated libssh_version.h
+    add_library(nodel_libssh INTERFACE)
+    target_include_directories(nodel_libssh INTERFACE ${libssh_SOURCE_DIR}/include ${libssh_BINARY_DIR}/include)
+    target_link_libraries(nodel_libssh INTERFACE ssh)
+
+    set(LIBSSH_FOUND TRUE)
+    set(LIBSSH_VERSION "${NODEL_LIBSSH_VERSION} (fetched)")
+    set(LIBSSH_INCLUDE_DIRS ${libssh_SOURCE_DIR}/include ${libssh_BINARY_DIR}/include)
+    set(LIBSSH_LIBRARY_DIRS $<TARGET_FILE_DIR:ssh>)
+    set(NODEL_LIBSSH_TARGET nodel_libssh)
+    set(NODEL_LIBSSH_DEPENDS ssh)
+    set(NODEL_LIBSSH_RPATH $<TARGET_FILE_DIR:ssh>)  # the library is not installed
 endif()
 
 set(NODEL_LIBSMB2_DEPENDS "")
@@ -287,7 +391,7 @@ if (rocksdb_FOUND)
 endif()
 
 if (LIBSSH_FOUND)
-    target_link_libraries(nodel_test PRIVATE PkgConfig::LIBSSH)
+    target_link_libraries(nodel_test PRIVATE ${NODEL_LIBSSH_TARGET})
 endif()
 
 if (LIBSMB2_FOUND)
@@ -504,7 +608,7 @@ else()
 
     add_custom_target(
         pyext ALL
-        DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS} ${NODEL_LIBSMB2_DEPENDS}
+        DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS} ${NODEL_LIBSSH_DEPENDS} ${NODEL_LIBSMB2_DEPENDS}
                 ${CMAKE_SOURCE_DIR}/pyext/setup.py
                 ${CMAKE_SOURCE_DIR}/pyext/setup.cfg
                 ${CMAKE_SOURCE_DIR}/pyext/src/nodel/__init__.py
@@ -519,7 +623,7 @@ else()
             NODEL_PYEXT_ROCKSDB_FOUND="${rocksdb_FOUND}"
             NODEL_PYEXT_SFTP_FOUND="${NODEL_PYEXT_SFTP}"
             NODEL_PYEXT_SMB_FOUND="${NODEL_PYEXT_SMB}"
-            NODEL_PYEXT_RPATH="${NODEL_LIBSMB2_RPATH}"
+            NODEL_PYEXT_RPATH="${NODEL_LIBSSH_RPATH};${NODEL_LIBSMB2_RPATH}"
             NODEL_PYEXT_TVIEW="${NODEL_PYEXT_TVIEW}"
             NODEL_PYEXT_CURSES="${NODEL_CURSES_LIB_NAME}"
             NODEL_PYEXT_ZLIB="${NODEL_ZLIB_LIB_NAME}"
