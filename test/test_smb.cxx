@@ -88,7 +88,7 @@ TEST_F(Smb, RoundTrip) {
     EXPECT_EQ(reread.get("['tea.tgz']['in_tar.json'].tea"_path), "Keemun");
     EXPECT_TRUE(filesystem::is_dir(reread.get("sub"_key)));
 
-    // update, and delete
+    // update, and delete, while reread has the archives open
     dir.set("['tea.json'].favorite"_path, "Oolong");
     dir.set("['tea.zip']['in_zip.json']"_path, "{'tea': 'Lapsang'}"_json);
     dir.del("sub"_key);
@@ -130,6 +130,85 @@ TEST_F(Smb, MissingDirectory) {
     } catch (const NodelException& exc) {
         EXPECT_TRUE(exception_message(exc).find("No such file") != std::string::npos) << exception_message(exc);
     }
+}
+
+namespace {
+
+/// Returns the contents of an archive whose entry "b.json" is at its start,
+/// beyond the read buffer that holds the end of the archive (the zip central
+/// directory, or the last tar header), so that reading it reads the file
+/// again.  "a.json" is at the end.  "filler.txt" is random text, which keeps
+/// a zip archive large, because it doesn't compress much.
+Object archive() {
+    std::string filler(256 * 1024, ' ');
+    uint32_t x = 12345;
+    for (auto& c : filler) {
+        x = x * 1664525u + 1013904223u;
+        c = char('a' + (x >> 24) % 26);
+    }
+    Object obj{Object::OMAP};
+    obj.set("b.json"_key, "{'tea': 'Bancha'}"_json);
+    obj.set("filler.txt"_key, filler);
+    obj.set("a.json"_key, "{'tea': 'Assam'}"_json);
+    return obj;
+}
+
+/// Expects reading @p path from @p root to fail with an error containing @p error.
+void expect_read_error(const Object& root, const OPath& path, const std::string& error) {
+    try {
+        root.get(path);
+        FAIL() << "no error reading " << path.to_str();
+    } catch (const NodelException& exc) {
+        EXPECT_NE(exception_message(exc).find(error), std::string::npos) << exception_message(exc);
+    }
+}
+
+} // namespace
+
+TEST_F(Smb, ReplacedArchive) {
+    Object dir = test_dir("rw");
+    dir.set("tea.zip"_key, archive());
+    dir.set("tea.tar"_key, archive());
+    dir.save();
+
+    // another root reads an entry of each archive, and keeps them open
+    Object other = test_dir("r");
+    EXPECT_EQ(other.get("['tea.zip']['a.json'].tea"_path), "Assam");
+    EXPECT_EQ(other.get("['tea.tar']['a.json'].tea"_path), "Assam");
+
+    // which doesn't stop them from being replaced
+    dir.set("['tea.zip']['a.json']"_path, "{'tea': 'Darjeeling'}"_json);
+    dir.set("['tea.tar']['a.json']"_path, "{'tea': 'Darjeeling'}"_json);
+    dir.save();
+
+    Object reread = test_dir("r");
+    EXPECT_EQ(reread.get("['tea.zip']['a.json'].tea"_path), "Darjeeling");
+    EXPECT_EQ(reread.get("['tea.zip']['b.json'].tea"_path), "Bancha");
+    EXPECT_EQ(reread.get("['tea.tar']['a.json'].tea"_path), "Darjeeling");
+    EXPECT_EQ(reread.get("['tea.tar']['b.json'].tea"_path), "Bancha");
+
+    // the other root keeps what it read, but can't read the rest
+    EXPECT_EQ(other.get("['tea.zip']['a.json'].tea"_path), "Assam");
+    EXPECT_EQ(other.get("['tea.tar']['a.json'].tea"_path), "Assam");
+    expect_read_error(other, "['tea.zip']['b.json'].tea"_path, "File changed since it was opened");
+    expect_read_error(other, "['tea.tar']['b.json'].tea"_path, "File changed since it was opened");
+}
+
+TEST_F(Smb, DeletedArchive) {
+    Object dir = test_dir("rw");
+    dir.set("tea.zip"_key, archive());
+    dir.save();
+
+    // another root reads an entry of the archive, and keeps it open
+    Object other = test_dir("r");
+    EXPECT_EQ(other.get("['tea.zip']['a.json'].tea"_path), "Assam");
+
+    // which doesn't stop it from being deleted
+    dir.del("tea.zip"_key);
+    dir.save();
+    EXPECT_TRUE(test_dir("r").get("tea.zip"_key) == nil);
+
+    expect_read_error(other, "['tea.zip']['b.json'].tea"_path, "File was deleted since it was opened");
 }
 
 //////////////////////////////////////////////////////////////////////////////

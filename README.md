@@ -160,7 +160,12 @@ Authentication:
 
 The connection opens when the bound Object is first used, and is opened again if it's lost.  Files are read
 through seekable remote streams, so opening a `.zip` transfers only its directory and the entries you access.
-A gzip-compressed tar archive is transferred whole.
+A gzip-compressed tar archive is transferred whole.  An open `.zip` or uncompressed `.tar` keeps its remote file
+open until its Object is freed.  SMB servers refuse to replace or delete a file that is open, so before saving or
+deleting a file, nodel closes it in the other Objects that the same thread bound with `smb://`.  It's opened again
+when one of them next reads it, and that read fails ("File changed since it was opened", or "File was deleted
+since it was opened") if the file was replaced or deleted.  The entries those Objects already read are unaffected.
+Saving still fails ("File is in use") while another thread, process or client has the file open.
 
 Both libraries are optional: CMake finds them with `pkg-config` and enables each scheme, its tests, and its
 support in the Python extension, only if its library is found.  Both are LGPL-2.1, so they are always linked

@@ -65,6 +65,10 @@ class ZipFileReader
 
     bool is_open() const { return mp_in != nullptr; }
 
+    /// Returns the stream that the archive is read from, or nullptr if the
+    /// reader is closed.
+    const std::istream* input() const { return mp_in.get(); }
+
   private:
     void read_directory();
     void read_at(uint64_t offset, char* buf, size_t size);

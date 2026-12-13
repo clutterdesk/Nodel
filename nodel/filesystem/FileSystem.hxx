@@ -64,6 +64,16 @@ class InputFile : public std::istream
     uint64_t m_size = 0;
 };
 
+/// Returns the error of @p p_in, if it is an InputFile whose stream is bad,
+/// otherwise an empty string.  A reader of an archive reports the failures
+/// that the error causes ("archive is truncated", a parse error), but the
+/// error itself, such as a lost connection, says more.
+inline
+std::string input_file_error(const std::istream* p_in) {
+    auto p_file = dynamic_cast<const InputFile*>(p_in);
+    return (p_file != nullptr && p_file->bad())? p_file->error_message(): std::string{};
+}
+
 /////////////////////////////////////////////////////////////////////////////
 /// A file opened for writing by FileSystem::open_write.
 /// - Call close() to see errors: the destructor closes the file, but ignores

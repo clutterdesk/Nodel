@@ -237,11 +237,13 @@ void impl::ZipFileEntry::read(const Object& target) {
         return;
     }
 
+    Object obj;
+    std::string error;
     try {
         const auto& entry = mp_reader->entries().at(m_index);
         auto p_stream = mp_reader->open(entry);
         auto& stream = *p_stream;
-        Object obj = r_ser->read(stream, entry.size);
+        obj = r_ser->read(stream, entry.size);
 
         bool failed = !stream.eof() && stream.fail();
 
@@ -252,14 +254,19 @@ void impl::ZipFileEntry::read(const Object& target) {
         }
 
         if (!obj.is_valid()) {
-            report_read_error(desc, obj.to_str());
+            error = obj.to_str();
         } else if (failed) {
-            report_read_error(desc, "istream::fail");
-        } else {
-            read_set(target, obj);
+            error = "istream::fail";
         }
     } catch (std::exception& exc) {
-        report_read_error(desc, exc.what());
+        error = exception_message(exc);
+    }
+
+    if (error.empty()) {
+        read_set(target, obj);
+    } else {
+        auto file_error = input_file_error(mp_reader->input());
+        report_read_error(desc, file_error.empty()? error: file_error);
     }
 }
 

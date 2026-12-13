@@ -164,7 +164,8 @@ endif()
 # Optional Dependencies: libssh ("sftp" scheme) and libsmb2 ("smb" scheme)
 # - Both are LGPL-2.1, so they are always linked dynamically.
 # - Set PKG_CONFIG_PATH to find copies outside the default search path.
-# - libsmb2 is fetched and built, as a shared library, if it is not installed
+# - libsmb2 must be version 6.0.0 or later.  It is fetched and built, as a
+#   shared library, if it is not installed, or the installed copy is older
 #   (Homebrew doesn't have it).  Set NODEL_FETCH_LIBSMB2=OFF to prevent this.
 #----------------------------------------------------------------------------
 option(NODEL_FETCH_LIBSMB2 "Fetch and build libsmb2 if it is not installed" ON)
@@ -174,7 +175,7 @@ if (NOT CMAKE_CROSSCOMPILING)
 endif()
 if (PkgConfig_FOUND)
     pkg_check_modules(LIBSSH IMPORTED_TARGET libssh)
-    pkg_check_modules(LIBSMB2 IMPORTED_TARGET libsmb2)
+    pkg_check_modules(LIBSMB2 IMPORTED_TARGET libsmb2>=6.0.0)
 endif()
 
 set(NODEL_LIBSMB2_DEPENDS "")
@@ -183,7 +184,7 @@ if (LIBSMB2_FOUND)
     set(NODEL_LIBSMB2_TARGET PkgConfig::LIBSMB2)
 elseif (NODEL_FETCH_LIBSMB2 AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
     set(NODEL_LIBSMB2_TAG v6.0.0)
-    message(STATUS "libsmb2: not installed, fetching ${NODEL_LIBSMB2_TAG}")
+    message(STATUS "libsmb2: 6.0.0 or later is not installed, fetching ${NODEL_LIBSMB2_TAG}")
     FetchContent_Declare(
       libsmb2
       GIT_REPOSITORY https://github.com/sahlberg/libsmb2.git

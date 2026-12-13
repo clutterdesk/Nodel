@@ -69,6 +69,10 @@ class TarFileReader
 
     bool is_open() const { return mp_in != nullptr; }
 
+    /// Returns the stream that the archive is read from, or nullptr if the
+    /// reader is closed.
+    const std::istream* input() const { return mp_in.get(); }
+
   private:
     void init();
     void read_headers();

@@ -52,7 +52,7 @@ class RoundTrip:
         nd.save(base)
 
         reread = nd.bind(f'{self.base}/{self.dir}?perm=rw')
-        self.assertEqual(sorted(reread.keys()), ['sub', 'tea.json', 'tea.txt', 'tea.zip'])
+        self.assertEqual(sorted(nd.iter_keys(reread)), ['sub', 'tea.json', 'tea.txt', 'tea.zip'])
         self.assertEqual(reread['tea.json'].region, 'Assam')
         self.assertEqual(reread['tea.txt'], 'FTGFOP')
         self.assertEqual(reread.sub['more.txt'], 'SFTGFOP')
