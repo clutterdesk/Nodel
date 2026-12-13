@@ -3656,6 +3656,7 @@ void DataSource::set(const Object& target, const Object& value) {
     set_unsaved(true);
     m_cache = value;
     m_fully_cached = true;
+    m_read_failed = false;  // the value replaces whatever couldn't be read
 }
 
 inline
@@ -3876,6 +3877,14 @@ void DataSource::save(const Object& target, const Object& options) {
     if (m_unsaved) {
         m_write_failed = false;
 
+        // The cache of a failed read is incomplete, and writing it would lose, or delete,
+        // the data that couldn't be read.
+        if (m_read_failed && !is_sparse()) {
+            report_write_error("Not saved, because reading it failed (object path " +
+                               target.path().to_str() + ")");
+            return;
+        }
+
         if (m_fully_cached) {
             write(target, m_cache, options);
 
@@ -3954,7 +3963,12 @@ inline
 void DataSource::insure_fully_cached(const Object& target) {
     if (!m_fully_cached) {
 //        DEBUG("Loading: {}", target.path().to_str());
+        m_read_failed = false;
         read(target);
+
+        // A failed read (with throw_read_error off) leaves the cache incomplete, so it's
+        // not fully cached: the next access reads again, and save() refuses to write it.
+        if (m_read_failed) return;
 
         m_fully_cached = true;
 

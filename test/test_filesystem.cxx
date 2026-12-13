@@ -522,6 +522,7 @@ struct MemStore
     size_t max_io = 0;        ///< if not 0, the most bytes moved by one pread or pwrite
     bool fail_read = false;   ///< inject pread failures
     bool fail_write = false;  ///< inject pwrite failures
+    bool fail_list = false;   ///< inject list_directory failures
     size_t open_files = 0;
 };
 
@@ -573,6 +574,7 @@ class MemoryFileSystem : public FileSystem
     MemoryFileSystem(const std::shared_ptr<MemStore>& p_store, size_t buf_size) : mp_store{p_store}, m_buf_size{buf_size} {}
 
     std::vector<DirEntry> list_directory(const path& dir) override {
+        if (mp_store->fail_list) throw FileSystemError("injected list failure");
         auto key = dir.generic_string();
         if (!is_dir(key)) throw FileSystemError("No such directory");
         std::vector<DirEntry> entries;
@@ -821,6 +823,40 @@ TEST(MemFs, ReadErrorNoThrow) {
     auto json = root.get("example.json"_key);
     p_store->fail_read = true;
     EXPECT_FALSE(json.is_valid());
+}
+
+TEST(MemFs, SaveAfterFailedRead) {
+    // issue #46: saving a directory whose read failed deleted the files it couldn't read
+    auto p_store = make_mem_store();
+    DataSource::Options options;
+    options.throw_read_error = false;
+    options.quiet_read = true;
+    auto p_ds = new Directory(new Registry{default_registry()}, new MemoryFileSystem(p_store, 7),
+                              "/mem/root", DataSource::Origin::SOURCE);
+    p_ds->set_options(options);
+    Object root = p_ds;
+
+    p_store->fail_list = true;
+    EXPECT_EQ(root.size(), 0UL);
+    root.set("new.txt"_key, "x");
+    try {
+        root.save();
+        FAIL() << "saved a directory whose read failed";
+    } catch (const NodelException& exc) {
+        EXPECT_NE(exception_message(exc).find("Not saved, because reading it failed"), std::string::npos)
+            << exception_message(exc);
+    }
+    EXPECT_TRUE(p_store->has("/mem/root/example.json"));
+    EXPECT_FALSE(p_store->has("/mem/root/new.txt"));
+
+    // once the directory can be read, the next access reads it, and the save keeps its files
+    p_store->fail_list = false;
+    EXPECT_TRUE(root.get("example.json"_key) != nil);
+    EXPECT_EQ(root.get("new.txt"_key), "x");
+    root.save();
+    EXPECT_TRUE(p_store->has("/mem/root/example.json"));
+    EXPECT_TRUE(p_store->has("/mem/root/more/example.csv"));
+    EXPECT_EQ(p_store->data("/mem/root/new.txt"), "x");
 }
 
 TEST(MemFs, MissingDirectory) {
