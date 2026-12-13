@@ -143,6 +143,15 @@ class TestModule(unittest.TestCase):
         obj = nd.new([])
         self.assertEqual(nd.ref_count(obj), 1)
 
+    def test_iterators_release_object(self):
+        # issue #45: each iterator held an extra reference, so it, and the Object, leaked
+        obj = nd.new({'x': [1, 2], 'y': 3})
+        for make_iter in (nd.iter_keys, nd.iter_values, nd.iter_items, nd.iter_tree, iter):
+            it = make_iter(obj)
+            self.assertEqual(sys.getrefcount(it), 2, make_iter.__name__)  # it, and the argument
+            del it
+            self.assertEqual(nd.ref_count(obj), 1, make_iter.__name__)
+
     def test_complete_map_with_object(self):
         root = nd.new({})
         b = nd.complete(root, ['a', 'b'], {'c': 'C'})

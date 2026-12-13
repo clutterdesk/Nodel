@@ -92,9 +92,9 @@ PyObject* iter_keys(PyObject* obj, PyObject* slice) {
         nit->it = nit->range.begin();
         nit->end = nit->range.end();
 
-        Py_INCREF(nit);
-        return (PyObject*)nit;
+        return (PyObject*)nit;  // tp_alloc returned a new reference
     } catch (const std::exception& ex) {
+        Py_DECREF(nit);
         PyErr_SetString(PyExc_RuntimeError, ex.what());
         return NULL;
     }
@@ -113,9 +113,9 @@ PyObject* iter_values(PyObject* obj, PyObject* slice) {
         nit->it = nit->range.begin();
         nit->end = nit->range.end();
 
-        Py_INCREF(nit);
-        return (PyObject*)nit;
+        return (PyObject*)nit;  // tp_alloc returned a new reference
     } catch (const std::exception& ex) {
+        Py_DECREF(nit);
         PyErr_SetString(PyExc_RuntimeError, ex.what());
         return NULL;
     }
@@ -410,9 +410,9 @@ static PyObject* mod_iter_items(PyObject* mod, PyObject *const *args, Py_ssize_t
         nit->it = nit->range.begin();
         nit->end = nit->range.end();
 
-        Py_INCREF(nit);
-        return (PyObject*)nit;
+        return (PyObject*)nit;  // tp_alloc returned a new reference
     } catch (const std::exception& ex) {
+        Py_DECREF(nit);
         PyErr_SetString(PyExc_RuntimeError, ex.what());
         return NULL;
     }
@@ -441,9 +441,9 @@ static PyObject* mod_iter_tree(PyObject* mod, PyObject* arg) {
         nit->it = nit->range.begin();
         nit->end = nit->range.end();
 
-        Py_INCREF(nit);
-        return (PyObject*)nit;
+        return (PyObject*)nit;  // tp_alloc returned a new reference
     } catch (const std::exception& ex) {
+        Py_DECREF(nit);
         PyErr_SetString(PyExc_RuntimeError, ex.what());
         return NULL;
     }
