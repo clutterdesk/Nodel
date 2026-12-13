@@ -164,7 +164,11 @@ endif()
 # Optional Dependencies: libssh ("sftp" scheme) and libsmb2 ("smb" scheme)
 # - Both are LGPL-2.1, so they are always linked dynamically.
 # - Set PKG_CONFIG_PATH to find copies outside the default search path.
+# - libsmb2 is fetched and built, as a shared library, if it is not installed
+#   (Homebrew doesn't have it).  Set NODEL_FETCH_LIBSMB2=OFF to prevent this.
 #----------------------------------------------------------------------------
+option(NODEL_FETCH_LIBSMB2 "Fetch and build libsmb2 if it is not installed" ON)
+
 if (NOT CMAKE_CROSSCOMPILING)
     find_package(PkgConfig QUIET)
 endif()
@@ -172,6 +176,52 @@ if (PkgConfig_FOUND)
     pkg_check_modules(LIBSSH IMPORTED_TARGET libssh)
     pkg_check_modules(LIBSMB2 IMPORTED_TARGET libsmb2)
 endif()
+
+set(NODEL_LIBSMB2_DEPENDS "")
+set(NODEL_LIBSMB2_RPATH "")
+if (LIBSMB2_FOUND)
+    set(NODEL_LIBSMB2_TARGET PkgConfig::LIBSMB2)
+elseif (NODEL_FETCH_LIBSMB2 AND NOT CMAKE_CROSSCOMPILING AND NOT WIN32)
+    set(NODEL_LIBSMB2_TAG v6.0.0)
+    message(STATUS "libsmb2: not installed, fetching ${NODEL_LIBSMB2_TAG}")
+    FetchContent_Declare(
+      libsmb2
+      GIT_REPOSITORY https://github.com/sahlberg/libsmb2.git
+      GIT_TAG        ${NODEL_LIBSMB2_TAG}
+    )
+
+    # libsmb2 declares BUILD_SHARED_LIBS with option(), which would create a
+    # cache entry that also makes the other dependencies shared.  With policy
+    # CMP0077, option() uses this normal variable instead, which is removed
+    # once libsmb2 is added.
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(BUILD_SHARED_LIBS ON)
+
+    # On macOS, libsmb2 enables Kerberos when the SDK has krb5/krb5.h, but it
+    # builds its Kerberos support only on Linux, so linking fails.  Defining
+    # the result of its header check disables Kerberos, leaving NTLM.
+    if (APPLE)
+        set(HAVE_LIBKRB5 OFF)
+    endif()
+
+    FetchContent_MakeAvailable(libsmb2)
+    unset(BUILD_SHARED_LIBS)
+    unset(CMAKE_POLICY_DEFAULT_CMP0077)
+    unset(HAVE_LIBKRB5)
+
+    add_library(nodel_libsmb2 INTERFACE)
+    target_include_directories(nodel_libsmb2 INTERFACE ${libsmb2_SOURCE_DIR}/include)
+    target_link_libraries(nodel_libsmb2 INTERFACE smb2)
+
+    set(LIBSMB2_FOUND TRUE)
+    set(LIBSMB2_VERSION "${NODEL_LIBSMB2_TAG} (fetched)")
+    set(LIBSMB2_INCLUDE_DIRS ${libsmb2_SOURCE_DIR}/include)
+    set(LIBSMB2_LIBRARY_DIRS $<TARGET_FILE_DIR:smb2>)
+    set(NODEL_LIBSMB2_TARGET nodel_libsmb2)
+    set(NODEL_LIBSMB2_DEPENDS smb2)
+    set(NODEL_LIBSMB2_RPATH $<TARGET_FILE_DIR:smb2>)  # the library is not installed
+endif()
+
 if (LIBSSH_FOUND)
     message(STATUS "libssh ${LIBSSH_VERSION}: enabling the sftp scheme")
 else()
@@ -240,7 +290,7 @@ if (LIBSSH_FOUND)
 endif()
 
 if (LIBSMB2_FOUND)
-    target_link_libraries(nodel_test PRIVATE PkgConfig::LIBSMB2)
+    target_link_libraries(nodel_test PRIVATE ${NODEL_LIBSMB2_TARGET})
 endif()
 
 target_include_directories(nodel_test PRIVATE
@@ -453,7 +503,7 @@ else()
 
     add_custom_target(
         pyext ALL
-        DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS}
+        DEPENDS nodel_test ${NODEL_ZLIB_DEPENDS} ${NODEL_LIBSMB2_DEPENDS}
                 ${CMAKE_SOURCE_DIR}/pyext/setup.py
                 ${CMAKE_SOURCE_DIR}/pyext/setup.cfg
                 ${CMAKE_SOURCE_DIR}/pyext/src/nodel/__init__.py
@@ -468,6 +518,7 @@ else()
             NODEL_PYEXT_ROCKSDB_FOUND="${rocksdb_FOUND}"
             NODEL_PYEXT_SFTP_FOUND="${NODEL_PYEXT_SFTP}"
             NODEL_PYEXT_SMB_FOUND="${NODEL_PYEXT_SMB}"
+            NODEL_PYEXT_RPATH="${NODEL_LIBSMB2_RPATH}"
             NODEL_PYEXT_TVIEW="${NODEL_PYEXT_TVIEW}"
             NODEL_PYEXT_CURSES="${NODEL_CURSES_LIB_NAME}"
             NODEL_PYEXT_ZLIB="${NODEL_ZLIB_LIB_NAME}"

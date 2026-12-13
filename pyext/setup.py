@@ -49,6 +49,9 @@ nodel_curses = os.environ.get('NODEL_PYEXT_CURSES', 'ncurses' if sys.platform ==
 nodel_pyext_include = re.split(r'\s+', os.environ.get('NODEL_PYEXT_INCLUDE'))
 nodel_pyext_lib_path = re.split(r'\s+', os.environ.get('NODEL_PYEXT_LIB_PATH'))
 
+# directories of shared libraries that are not installed, such as a libsmb2 built by CMake
+nodel_pyext_rpath = [path for path in re.split(r'\s+', os.environ.get('NODEL_PYEXT_RPATH', '')) if path]
+
 cond_libs = [
     ('dwarf', 1),
     ('zstd', 1),
@@ -91,7 +94,7 @@ setup(
             ],
             library_dirs=nodel_pyext_lib_path,
             libraries=[lib for (lib, cond) in cond_libs if cond],
-            extra_link_args=[]
+            extra_link_args=[f'-Wl,-rpath,{path}' for path in nodel_pyext_rpath]
         ),
     ]
 )

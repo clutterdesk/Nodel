@@ -164,10 +164,12 @@ A gzip-compressed tar archive is transferred whole.
 
 Both libraries are optional: CMake finds them with `pkg-config` and enables each scheme, its tests, and its
 support in the Python extension, only if its library is found.  Both are LGPL-2.1, so they are always linked
-dynamically.  libssh is available from Homebrew (`brew install libssh`).  libsmb2 is not in Homebrew: build it
-from source with `-DBUILD_SHARED_LIBS=ON`, and add its `lib/pkgconfig` directory to `PKG_CONFIG_PATH`.  The tests
-that need a server are skipped unless `NODEL_TEST_SFTP_URI` or `NODEL_TEST_SMB_URI` is set (see
-`test/test_sftp.cxx`, `test/test_smb.cxx` and `pyext/test/test_net.py`).
+dynamically.  libssh is available from Homebrew (`brew install libssh`).  libsmb2 is not in Homebrew, so if
+`pkg-config` doesn't find it, CMake fetches libsmb2 v6.0.0 and builds it as a shared library in the build directory
+(set `-DNODEL_FETCH_LIBSMB2=OFF` to prevent this).  On macOS, that copy is built without Kerberos, so logins use NTLM.
+The Python extension finds that copy through an rpath into the build directory, so the wheel only works on the
+machine that built it.  The tests that need a server are skipped unless `NODEL_TEST_SFTP_URI` or
+`NODEL_TEST_SMB_URI` is set (see `test/test_sftp.cxx`, `test/test_smb.cxx` and `pyext/test/test_net.py`).
 
 ## Python Attribute Syntax
 In the Python extension, the keys of map objects can be accessed as if they were *attributes*, for convenience.
